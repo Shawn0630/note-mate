@@ -7072,11 +7072,11 @@ async function runNotebookCells(list, statusEl) {
 // via innerHTML, and the rebuild re-lays out every cell at fresh heights,
 // so the preserved scrollTop lands on different content — the view drifts
 // down a little on every add (measured: +38px at scrollTop 600, +76px at
-// 1200, worse the further down the notebook is scrolled). The add-cell
-// handlers capture the scrollTop at click time; the render restores it
-// after fitCellEditors() settles the cell heights, so the view stays
-// where it was. The flag is only set by add-cell, so tab switches and
-// other re-renders still start at the top as before.
+// 1200, worse the further down the notebook is scrolled). Delete has the
+// same drift. The add/delete handlers capture the scrollTop at click time;
+// the render restores it after fitCellEditors() settles the cell heights,
+// so the view stays where it was. The flag is only set by add/delete, so
+// tab switches and other re-renders still start at the top as before.
 let pendingNbScrollTop = null;
 function captureNbScrollTop() {
   const body = $('#notebook-body', view);
@@ -7250,6 +7250,7 @@ function renderIpynbBody(body) {
         pushUndoEntry(nbUndoStack(), deleteUndoEntry({ cell: nb.cells[idx], index: idx }));
         nb.cells.splice(idx, 1);
         state.exportSelection = new Set(); // indexes shift — drop the selection
+        captureNbScrollTop();
         await saveNotebook();
         renderNotebookBody();
       });
