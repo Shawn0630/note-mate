@@ -7068,6 +7068,21 @@ async function runNotebookCells(list, statusEl) {
   }
 }
 
+// Add-cell scroll preservation: renderIpynbBody rebuilds #notebook-body
+// via innerHTML, and the rebuild re-lays out every cell at fresh heights,
+// so the preserved scrollTop lands on different content — the view drifts
+// down a little on every add (measured: +38px at scrollTop 600, +76px at
+// 1200, worse the further down the notebook is scrolled). The add-cell
+// handlers capture the scrollTop at click time; the render restores it
+// after fitCellEditors() settles the cell heights, so the view stays
+// where it was. The flag is only set by add-cell, so tab switches and
+// other re-renders still start at the top as before.
+let pendingNbScrollTop = null;
+function captureNbScrollTop() {
+  const body = $('#notebook-body', view);
+  pendingNbScrollTop = body ? body.scrollTop : null;
+}
+
 function renderIpynbBody(body) {
   const nb = state.activeNotebook;
   const lang = nb?.metadata?.language_info?.name
@@ -7253,6 +7268,7 @@ function renderIpynbBody(body) {
       commitAllNbEdits();
       pushUndoEntry(nbUndoStack(), addUndoEntry({ cell: newCell }));
       state.exportSelection = new Set(); // indexes shift — drop the selection
+      captureNbScrollTop();
       saveNotebook().then(() => renderNotebookBody());
     });
     $(`[data-add-code="${idx}"]`, addRow).addEventListener('click', () => {
@@ -7261,6 +7277,7 @@ function renderIpynbBody(body) {
       commitAllNbEdits();
       pushUndoEntry(nbUndoStack(), addUndoEntry({ cell: newCell }));
       state.exportSelection = new Set(); // indexes shift — drop the selection
+      captureNbScrollTop();
       saveNotebook().then(() => renderNotebookBody());
     });
     wrap.appendChild(addRow);
@@ -7280,6 +7297,7 @@ function renderIpynbBody(body) {
       nb.cells.push(newCell);
       commitAllNbEdits();
       pushUndoEntry(nbUndoStack(), addUndoEntry({ cell: newCell }));
+      captureNbScrollTop();
       saveNotebook().then(() => renderNotebookBody());
     };
     for (const [label, cellType] of [['+ Markdown cell', 'markdown'], ['+ Code cell', 'code']]) {
@@ -7300,6 +7318,12 @@ function renderIpynbBody(body) {
   // 0 and are re-fit by applyReaderLayout when the pane reappears.
   fitCellEditors();
   markAiTargetCell(); // re-apply the pinned-target outline after a re-render
+  // Restore the pre-add scroll position (see captureNbScrollTop): the
+  // rebuild re-laid out every cell, so scrollTop drifted.
+  if (pendingNbScrollTop != null) {
+    body.scrollTop = pendingNbScrollTop;
+    pendingNbScrollTop = null;
+  }
 }
 
 function outputsFromExecuteResult(result) {
