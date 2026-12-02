@@ -1139,6 +1139,45 @@ input[type="text"].note-tab-input {
   background: transparent;
   color: #f3ead7;
 }
+/* Python code completion popup (Jedi-backed): one fixed-position
+   element, positioned under the caret by JS. Same dark code surface
+   as the cells, so it reads as part of the editor. */
+.nb-complete-popup {
+  position: fixed;
+  z-index: 200;
+  width: 380px;
+  max-width: calc(100vw - 16px);
+  max-height: 240px;
+  overflow-y: auto;
+  background: #2b2620;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, .45);
+  padding: 4px;
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 13px;
+  line-height: 1.6;
+  color: #f3ead7;
+}
+.nb-complete-row {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  padding: 3px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.nb-complete-row.selected { background: #4a4238; }
+.nb-complete-name { flex: none; }
+.nb-complete-type { flex: none; color: #8a7a68; font-size: 12px; }
+.nb-complete-desc {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: #8a7a68;
+  font-size: 12px;
+}
 .nb-cell-foot { display: flex; gap: 8px; padding: 8px 10px; border-top: 1px solid var(--line); }
 .nb-output {
   border-top: 1px solid var(--line);

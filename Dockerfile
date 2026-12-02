@@ -38,6 +38,11 @@ FROM node:22-bookworm-slim
 # (build failed 2026-11-13: "No matching distribution found for
 # flit_core"). Versions are pinned to the +cpu builds so the extra index
 # can never swap in PyPI's CUDA-flavoured torch/torchvision.
+# jedi rides the same install: it is the /api/complete engine (static
+# analysis for Python code completion in notebook cells — it never
+# executes the code). A build-time install like torch/scipy, not a
+# runtime-recorded package, so completion works on a fresh container
+# without a first-run install.
 RUN apt-get update && apt-get install -y --no-install-recommends \
       python3 \
       python3-pip \
@@ -49,7 +54,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
          'torch==2.15.0+cpu' 'torchvision==0.29.2+cpu' \
          --index-url https://download.pytorch.org/whl/cpu \
          --extra-index-url https://pypi.org/simple \
-    && python3 -m pip install --no-cache-dir --break-system-packages scipy matplotlib
+    && python3 -m pip install --no-cache-dir --break-system-packages scipy matplotlib jedi
 
 WORKDIR /app
 

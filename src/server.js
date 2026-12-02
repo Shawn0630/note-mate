@@ -2759,6 +2759,57 @@ async function runCommand(cmd, args, cwd, env = {}) {
   }
 }
 
+// ---- Python code completion (Jedi, static analysis — never executes
+// user code) ----
+// POST /api/complete {language, code, line, column} →
+//   {completions: [{name, type, description}]} (Jedi's order, ≤50).
+// line is 1-based, column is 0-based chars-before-cursor on that line.
+// Completion must never break typing: any runner failure degrades to
+// an empty list (logged) instead of an error status.
+app.post('/api/complete', async (req, res, next) => {
+  try {
+    const { language, code, line, column } = req.body ?? {};
+    if (language !== 'python') {
+      return res.status(400).json({ error: 'language must be python' });
+    }
+    if (typeof code !== 'string' || !code.trim()) {
+      return res.status(400).json({ error: 'code must be a non-empty string' });
+    }
+    if (Buffer.byteLength(code, 'utf8') > MAX_CODE_BYTES) {
+      return res.status(400).json({ error: `code exceeds the ${MAX_CODE_BYTES / 1024}KB limit` });
+    }
+    const lines = code.split('\n');
+    if (!Number.isInteger(line) || line < 1 || line > lines.length) {
+      return res.status(400).json({ error: 'line must be a 1-based line in code' });
+    }
+    if (!Number.isInteger(column) || column < 0 || column > lines[line - 1].length) {
+      return res.status(400).json({ error: 'column must be within its line' });
+    }
+
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'note-mate-complete-'));
+    try {
+      await fsp.writeFile(path.join(dir, 'input.json'), JSON.stringify({ code, line, column }), 'utf8');
+      const runnerPath = fileURLToPath(new URL('./completeRunner.py', import.meta.url));
+      const run = await runCommand('python3', [runnerPath, path.join(dir, 'input.json'), path.join(dir, 'output.json')], dir);
+      let parsed = null;
+      try {
+        parsed = JSON.parse(await fsp.readFile(path.join(dir, 'output.json'), 'utf8'));
+      } catch {
+        parsed = null;
+      }
+      if (!parsed || !Array.isArray(parsed.completions)) {
+        console.error('complete runner failed:', (run.stderr || run.stdout || 'no output').slice(0, 500));
+        return res.json({ completions: [] });
+      }
+      return res.json({ completions: parsed.completions });
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  } catch (err) {
+    next(err);
+  }
+});
+
 app.post('/api/execute', async (req, res, next) => {
   try {
     const { language, code, cells } = req.body ?? {};

@@ -6515,6 +6515,7 @@ function openAnchorImpressionsMenu(anchorBtn, ta) {
 }
 
 function renderNotebookBody() {
+  closeNbComplete(); // a re-render rebuilds the cells: drop any popup
   const body = $('#notebook-body', view);
   if (!body) return;
   body.classList.remove('has-quick-actions'); // re-added below for md notes
@@ -7083,6 +7084,296 @@ function captureNbScrollTop() {
   pendingNbScrollTop = body ? body.scrollTop : null;
 }
 
+/* ---------------- Python code completion (Jedi-backed) ---------------- */
+// IDE-style completion for Python code cells only (Java/JS have no
+// engine for this yet). Typing '.' (or Ctrl+Space) asks POST
+// /api/complete, which runs Jedi static analysis server-side — the
+// code is never executed. The popup is one reusable fixed-position
+// element in document.body (never inside #notebook-body, so a
+// re-render cannot strand it); it closes on Esc, blur, notebook
+// scroll and any re-render.
+// While open, typing filters the cached list by the current prefix;
+// a new '.' (or Ctrl+Space) re-requests instead. Tab/Enter accept the
+// selected row, ↑↓ move it. Tab is only intercepted while the popup
+// is open with a selection — otherwise it keeps its default behavior
+// (moves focus, as today; it never inserted a tab in these cells).
+const NB_COMPLETE_DEBOUNCE_MS = 150;
+const NB_COMPLETE_MAX_CTX_BYTES = 180 * 1024; // under the 200KB /api/complete cap
+let nbCompletePopup = null;
+let nbCompleteState = null; // {ta, cell, idx, items, filtered, sel}
+let nbCompleteSeq = 0; // bumped on close/request: stale responses are ignored
+let nbCompleteTimer = null;
+let nbCompleteScrollWatch = false;
+
+function nbCompleteEl() {
+  if (nbCompletePopup) return nbCompletePopup;
+  const el = document.createElement('div');
+  el.className = 'nb-complete-popup';
+  el.setAttribute('role', 'listbox');
+  el.hidden = true;
+  document.body.appendChild(el);
+  nbCompletePopup = el;
+  if (!nbCompleteScrollWatch) {
+    nbCompleteScrollWatch = true;
+    // The caret moves when the notebook scrolls, so the popup would
+    // point at the wrong place — close it instead of chasing.
+    document.addEventListener('scroll', (e) => {
+      if (e.target && e.target.id === 'notebook-body') closeNbComplete();
+    }, true);
+  }
+  return el;
+}
+
+function closeNbComplete() {
+  nbCompleteSeq++; // invalidate any in-flight request
+  if (nbCompleteTimer) { clearTimeout(nbCompleteTimer); nbCompleteTimer = null; }
+  nbCompleteState = null;
+  if (nbCompletePopup) nbCompletePopup.hidden = true;
+}
+
+// The identifier (if any) right before the caret: {start, prefix}, or
+// null when the cursor is not in a completable position (after a space,
+// '(', newline…). A bare word counts (Ctrl+Space case); right after a
+// dot the prefix is '' and every member matches.
+function nbCompletePrefix(ta) {
+  if (ta.selectionStart !== ta.selectionEnd) return null;
+  const before = ta.value.slice(0, ta.selectionStart);
+  if (!/[A-Za-z0-9_.)\]]$/.test(before)) return null;
+  const m = before.match(/([A-Za-z0-9_]*)$/);
+  const prefix = m ? m[1] : '';
+  return { start: ta.selectionStart - prefix.length, prefix };
+}
+
+// The completion context: the current cell (live textarea value) plus
+// every cell above it, joined with '\n' — so names defined earlier
+// (imports, `model = nn.Linear(...)`) complete too. Over the byte cap
+// (very large notebooks), keep the first two cells (imports usually
+// live there) plus the most recent cells that fit, and the current
+// cell. Returns {code, cellStart}: cellStart is the offset of the
+// current cell inside code, so the cursor offset is cellStart +
+// ta.selectionStart.
+function nbCompletionContext(cells, idx, currentValue) {
+  const sources = cells.slice(0, idx + 1)
+    .map((c, i) => (i === idx ? currentValue : nbCellSource(c)));
+  const byteLen = (s) => new TextEncoder().encode(s).length;
+  const joined = sources.join('\n');
+  if (byteLen(joined) <= NB_COMPLETE_MAX_CTX_BYTES) {
+    let cellStart = 0;
+    for (let i = 0; i < idx; i++) cellStart += sources[i].length + 1;
+    return { code: joined, cellStart };
+  }
+  const keep = [0, 1].filter((i) => i < idx);
+  let bytes = keep.reduce((n, i) => n + byteLen(sources[i]) + 1, 0)
+    + byteLen(sources[idx]) + 1;
+  const recent = [];
+  for (let i = idx - 1; i >= 2; i--) {
+    const b = byteLen(sources[i]) + 1;
+    if (bytes + b > NB_COMPLETE_MAX_CTX_BYTES) break;
+    recent.unshift(i);
+    bytes += b;
+  }
+  const order = [...keep, ...recent, idx];
+  let cellStart = 0;
+  for (const i of order) {
+    if (i === idx) break;
+    cellStart += sources[i].length + 1;
+  }
+  return { code: order.map((i) => sources[i]).join('\n'), cellStart };
+}
+
+function nbCursorPos(code, offset) {
+  const before = code.slice(0, offset);
+  return {
+    line: before.split('\n').length, // 1-based
+    column: offset - (before.lastIndexOf('\n') + 1), // 0-based, chars before cursor
+  };
+}
+
+async function requestNbComplete(ta, cell, idx) {
+  const mySeq = ++nbCompleteSeq;
+  const nb = state.activeNotebook;
+  if (!nb || !nb.cells) return;
+  const { code, cellStart } = nbCompletionContext(nb.cells, idx, ta.value);
+  const { line, column } = nbCursorPos(code, cellStart + ta.selectionStart);
+  let data;
+  try {
+    data = await apiJson('/api/complete', 'POST', { language: 'python', code, line, column });
+  } catch { return; } // completion never breaks typing
+  if (mySeq !== nbCompleteSeq) return; // superseded or closed meanwhile
+  if (!ta.isConnected || document.activeElement !== ta) return;
+  const items = Array.isArray(data?.completions) ? data.completions : [];
+  if (!items.length) { closeNbComplete(); return; }
+  openNbComplete(ta, cell, idx, items);
+}
+
+function scheduleNbComplete(ta, cell, idx) {
+  if (nbCompleteTimer) clearTimeout(nbCompleteTimer);
+  nbCompleteTimer = setTimeout(() => { nbCompleteTimer = null; requestNbComplete(ta, cell, idx); }, NB_COMPLETE_DEBOUNCE_MS);
+}
+
+function openNbComplete(ta, cell, idx, items) {
+  const pre = nbCompletePrefix(ta);
+  const p = (pre ? pre.prefix : '').toLowerCase();
+  const filtered = items.filter((it) => String(it.name || '').toLowerCase().startsWith(p));
+  if (!filtered.length) { closeNbComplete(); return; }
+  nbCompleteState = { ta, cell, idx, items, filtered, sel: 0 };
+  renderNbCompleteRows();
+  positionNbComplete(ta);
+  nbCompleteEl().hidden = false;
+}
+
+function filterNbComplete(ta) {
+  const st = nbCompleteState;
+  if (!st || st.ta !== ta) return;
+  const pre = nbCompletePrefix(ta);
+  if (!pre) { closeNbComplete(); return; }
+  const p = pre.prefix.toLowerCase();
+  st.filtered = st.items.filter((it) => String(it.name || '').toLowerCase().startsWith(p));
+  if (!st.filtered.length) { closeNbComplete(); return; }
+  if (st.sel >= st.filtered.length) st.sel = 0;
+  renderNbCompleteRows();
+  positionNbComplete(ta);
+}
+
+function renderNbCompleteRows() {
+  const st = nbCompleteState;
+  const el = nbCompleteEl();
+  el.innerHTML = '';
+  if (!st) return;
+  st.filtered.forEach((item, i) => {
+    const row = document.createElement('div');
+    row.className = 'nb-complete-row' + (i === st.sel ? ' selected' : '');
+    row.setAttribute('role', 'option');
+    row.innerHTML = `<span class="nb-complete-name">${esc(item.name)}</span>`
+      + `<span class="nb-complete-type">${esc(item.type || '')}</span>`
+      + `<span class="nb-complete-desc">${esc(item.description || '')}</span>`;
+    // mousedown (not click): it fires before the textarea's blur, so
+    // the accept lands even with the blur-dismiss timer running.
+    row.addEventListener('mousedown', (e) => { e.preventDefault(); acceptNbComplete(item); });
+    row.addEventListener('mouseover', () => { st.sel = i; renderNbCompleteRows(); });
+    el.appendChild(row);
+  });
+}
+
+// Caret position in viewport coordinates, via a mirror div with the
+// textarea's exact font/padding/width: the marker span at the end of
+// the text up to the caret gives the caret's offset in the unscrolled
+// text; subtract the textarea's scroll to land in the viewport.
+function caretCoords(ta) {
+  const cs = getComputedStyle(ta);
+  const mirror = document.createElement('div');
+  const ms = mirror.style;
+  ms.position = 'absolute';
+  ms.top = '0';
+  ms.left = '-9999px';
+  ms.visibility = 'hidden';
+  ms.whiteSpace = 'pre-wrap';
+  ms.wordWrap = 'break-word';
+  ms.overflowWrap = 'break-word';
+  ms.width = `${ta.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight)}px`;
+  ms.font = cs.font;
+  ms.lineHeight = cs.lineHeight;
+  ms.letterSpacing = cs.letterSpacing;
+  ms.tabSize = cs.tabSize;
+  ms.padding = cs.padding;
+  ms.border = cs.border;
+  mirror.textContent = ta.value.slice(0, ta.selectionStart);
+  const marker = document.createElement('span');
+  marker.textContent = '\u200b';
+  mirror.appendChild(marker);
+  document.body.appendChild(mirror);
+  const mRect = mirror.getBoundingClientRect();
+  const kRect = marker.getBoundingClientRect();
+  const taRect = ta.getBoundingClientRect();
+  document.body.removeChild(mirror);
+  return {
+    top: taRect.top + (kRect.top - mRect.top) - ta.scrollTop,
+    left: taRect.left + (kRect.left - mRect.left) - ta.scrollLeft,
+  };
+}
+
+function positionNbComplete(ta) {
+  const el = nbCompleteEl();
+  const coords = caretCoords(ta);
+  const cs = getComputedStyle(ta);
+  const lineHeight = parseFloat(cs.lineHeight) || 20;
+  const popH = Math.min(240, el.scrollHeight || 240);
+  let top = coords.top + lineHeight + 4;
+  let left = coords.left;
+  const maxLeft = window.innerWidth - 400;
+  if (left > maxLeft) left = Math.max(8, maxLeft);
+  if (top + popH > window.innerHeight - 8) { // flip above the caret
+    top = coords.top - popH - 4;
+    if (top < 8) top = 8;
+  }
+  el.style.top = `${top}px`;
+  el.style.left = `${left}px`;
+}
+
+function acceptNbComplete(item) {
+  const st = nbCompleteState;
+  if (!st) return;
+  const ta = st.ta;
+  if (!ta.isConnected) { closeNbComplete(); return; }
+  const pre = nbCompletePrefix(ta);
+  if (!pre) { closeNbComplete(); return; }
+  ta.value = ta.value.slice(0, pre.start) + item.name + ta.value.slice(ta.selectionStart);
+  const pos = pre.start + item.name.length;
+  ta.selectionStart = ta.selectionEnd = pos;
+  closeNbComplete();
+  ta.focus();
+  // The input event drives autosave + highlight + auto-grow, like typing.
+  ta.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
+// Wire completion onto one Python code-cell textarea.
+function attachNbComplete(ta, cell, idx) {
+  ta.addEventListener('input', (e) => {
+    if (nbCompleteState && nbCompleteState.ta === ta) {
+      // Popup open: narrow it, re-request on a new '.', close on
+      // anything that leaves the expression (space, paren, newline).
+      if (e.data === '.') { scheduleNbComplete(ta, cell, idx); return; }
+      if (e.data && /^[\w]$/.test(e.data)) { filterNbComplete(ta); return; }
+      if (e.inputType && e.inputType.startsWith('deleteContent')) { filterNbComplete(ta); return; }
+      closeNbComplete();
+      return;
+    }
+    // Popup closed: a '.' after an identifier/subscript/call opens it.
+    const before = ta.value.slice(0, ta.selectionStart);
+    if (!/[A-Za-z0-9_)\]]\.$/.test(before)) return;
+    scheduleNbComplete(ta, cell, idx);
+  });
+  ta.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === ' ') {
+      e.preventDefault();
+      requestNbComplete(ta, cell, idx);
+      return;
+    }
+    const st = nbCompleteState;
+    if (!st || st.ta !== ta) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      st.sel = Math.min(st.sel + 1, st.filtered.length - 1);
+      renderNbCompleteRows();
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      st.sel = Math.max(st.sel - 1, 0);
+      renderNbCompleteRows();
+    } else if (e.key === 'Enter' || e.key === 'Tab') {
+      e.preventDefault();
+      const item = st.filtered[st.sel];
+      if (item) acceptNbComplete(item);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      closeNbComplete();
+    }
+  });
+  // Delayed close: a mousedown on a popup row still lands first.
+  ta.addEventListener('blur', () => {
+    setTimeout(() => { if (document.activeElement !== ta) closeNbComplete(); }, 150);
+  });
+}
+
 function renderIpynbBody(body) {
   const nb = state.activeNotebook;
   const lang = nb?.metadata?.language_info?.name
@@ -7213,6 +7504,9 @@ function renderIpynbBody(body) {
       ta.addEventListener('blur', () => { commitNbEdit(cell); saveNotebook(); });
       ta.addEventListener('focus', () => { state.editorFocused = true; nbEditBaselines.begin(cell, nbCellSource(cell)); });
       ta.addEventListener('blur', () => { state.editorFocused = false; });
+      // Python code completion (Jedi-backed popup); other languages
+      // have no engine for this yet.
+      if (lang === 'python') attachNbComplete(ta, cell, idx);
       renderCellOutputs($(`[data-cell-output="${idx}"]`, cellEl), cell);
       $(`[data-cell-run="${idx}"]`, cellEl).addEventListener('click', async (e) => {
         const btn = e.currentTarget;
