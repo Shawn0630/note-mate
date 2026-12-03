@@ -8,7 +8,7 @@ process.env.NODE_ENV = 'test';
 const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'nm-exec-staging-'));
 process.env.DATA_DIR = tmp;
 
-const { default: app } = await import('../src/server.js');
+const { default: app, pythonSessions } = await import('../src/server.js');
 
 let server;
 let base;
@@ -70,6 +70,9 @@ before(async () => {
 });
 
 after(async () => {
+  // Sessions hold live python processes: kill them or node --test
+  // never drains (their handles keep the event loop alive).
+  pythonSessions.closeAll();
   await new Promise((resolve) => server.close(resolve));
   await fs.rm(tmp, { recursive: true, force: true });
 });

@@ -60,6 +60,7 @@ import { readAiCalls } from './aiCallLog.js';
 import { recordSyncLog, listSyncLog } from './syncLog.js';
 import { completeJavaScript } from './jsComplete.js';
 import { completeJava } from './javaComplete.js';
+import { createPythonSessionManager, PYTHON_SESSION_IDLE_MS } from './pythonSessions.js';
 import { buildDataExport, applyDataImport } from './dataExport.js';
 import {
   SECTION_NOTEBOOKS_DIR, SECTION_ID_RE,
@@ -2742,22 +2743,43 @@ app.get('/api/projects/:slug/assets/:file', async (req, res, next) => {
 });
 
 // ---------------------------------------------------------------------------
-// Code execution — runs in a fresh temp dir, 10-minute timeout, dir
-// deleted after. Single-cell mode runs one snippet in isolation. Cells
-// mode (POST /api/execute with {language, cells: [{source}]}) runs cells
-// 0..N in ONE shared session via src/pythonRunner.py / src/jsRunner.mjs,
-// returning per-cell {stdout, stderr, exitCode, images, skipped}; a cell
-// that raises stops the run and later cells are skipped. Java has no
-// cells mode. v1 limitation: no network sandboxing. See README.md.
+// Code execution — Python runs in a persistent per-notebook session
+// (the Jupyter model: src/pythonSessions.js); JavaScript/Java run
+// one-shot per request, as before. Single-cell mode runs one snippet;
+// cells mode (POST /api/execute with {language, cells: [{source}]})
+// runs cells 0..N in order; a cell that raises stops the run and
+// later cells are skipped. Java has no cells mode. v1 limitation: no
+// network sandboxing. See README.md.
 //
-// Python runs may carry `notebook: {slug, path}` — the section notebook
-// the cells belong to. When that notebook was imported from a GitHub
-// repo, the repo's support files are staged into the temp dir (see
-// stageNotebookRepoFiles) so relative file reads resolve as in the
-// repo. JavaScript/Java runs ignore the notebook context.
+// Python sessions: one long-lived python3 process per notebook (keyed
+// by slug + notebook path), so an ad-hoc single-cell Run sees the
+// variables earlier cells defined. Runs are serialized per session.
+// Run all above passes {restart: true}: the session is restarted
+// first, then cells 0..idx run in the fresh session, which stays
+// alive for later ad-hoc Runs. Toolbar Run all runs in the current
+// session (no restart). A run that finds its session died, timed out,
+// or idle-expired carries sessionRestarted: true, so the client can
+// say the earlier variables were lost.
+//
+// Python runs may carry `notebook: {slug, path}` — the section
+// notebook the cells belong to. When that notebook was imported from
+// a GitHub repo, the repo's support files are staged into the
+// session's temp dir (see stageNotebookRepoFiles) so relative file
+// reads resolve as in the repo. JavaScript/Java runs ignore the
+// notebook context. A Python run with no notebook (a markdown code
+// block) has no session to join, so it runs one-shot via
+// pythonRunner.py with a single cell.
 // ---------------------------------------------------------------------------
 
 const LANGUAGES = new Set(['python', 'java', 'javascript']);
+
+// The per-notebook Python sessions (exported for tests: the kill and
+// idle-expiry paths need the live session handles).
+export const pythonSessions = createPythonSessionManager({
+  stageNotebookRepoFiles,
+  timeoutMs: EXEC_TIMEOUT_MS,
+  idleMs: PYTHON_SESSION_IDLE_MS,
+});
 
 /** Copy a directory tree (src → dest, contents into dest). */
 async function copyTree(src, dest) {
@@ -3063,6 +3085,57 @@ app.post('/api/inline-suggest', async (req, res, next) => {
   }
 });
 
+// ---- One-shot cells run (no session): python → src/pythonRunner.py
+// (one process, shared namespace, per-cell stdout/stderr/images;
+// plt.show() saves figures as PNGs), javascript → src/jsRunner.mjs
+// (one node process, cells concatenated into a single module, outputs
+// split back per cell on markers). Returns the per-cell results array.
+// Used for JavaScript cells mode and for Python runs with no notebook
+// (nothing to key a session on). A cell that raises stops the run and
+// later cells are marked skipped. ----
+async function runOneShotCells(language, sources, notebook) {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'note-mate-exec-'));
+  try {
+    await fsp.writeFile(
+      path.join(dir, 'cells.json'),
+      JSON.stringify(sources.map((source) => ({ source }))),
+      'utf8',
+    );
+    // Python runs stage the notebook's repo files and run from the
+    // notebook's repo folder (absolute runner paths, so the staged
+    // CWD does not break the cells/results files).
+    const { cwd } = language === 'python'
+      ? await stageNotebookRepoFiles(dir, notebook)
+      : { cwd: dir };
+    const runnerName = language === 'python' ? 'pythonRunner.py' : 'jsRunner.mjs';
+    const runnerPath = fileURLToPath(new URL(`./${runnerName}`, import.meta.url));
+    const cmd = language === 'python' ? 'python3' : 'node';
+    const run = await runCommand(
+      cmd,
+      [runnerPath, path.join(dir, 'cells.json'), path.join(dir, 'results.json')],
+      cwd, { MPLBACKEND: 'Agg' },
+    );
+    let parsed;
+    try {
+      parsed = JSON.parse(await fsp.readFile(path.join(dir, 'results.json'), 'utf8'));
+    } catch {
+      const err = new Error(
+        `execution runner failed: ${(run.stderr || run.stdout || 'no output').slice(0, 500)}`,
+      );
+      err.status = 500;
+      throw err;
+    }
+    if (!parsed || !Array.isArray(parsed.results) || parsed.results.length !== sources.length) {
+      const err = new Error('execution runner returned malformed results');
+      err.status = 500;
+      throw err;
+    }
+    return parsed.results;
+  } finally {
+    await fsp.rm(dir, { recursive: true, force: true });
+  }
+}
+
 app.post('/api/execute', async (req, res, next) => {
   try {
     const { language, code, cells } = req.body ?? {};
@@ -3070,12 +3143,12 @@ app.post('/api/execute', async (req, res, next) => {
       return res.status(400).json({ error: 'language must be python, java, or javascript' });
     }
 
-    // ---- run-all / run-above mode: cells 0..N in ONE shared session ----
-    // python → src/pythonRunner.py (one process, shared namespace, per-cell
-    // stdout/stderr/images; plt.show() saves figures as PNGs).
-    // javascript → src/jsRunner.mjs (one node process, cells concatenated
-    // into a single module, outputs split back per cell on markers).
-    // java has no run-all: cells cannot be concatenated into one program.
+    // ---- run-all / run-above mode: cells 0..N in order ----
+    // python with a notebook → the persistent per-notebook session
+    // (optionally restarted first: {restart: true} from Run all above).
+    // javascript → one-shot jsRunner.mjs. java has no run-all: cells
+    // cannot be concatenated into one program. python with no notebook
+    // → one-shot pythonRunner.py.
     if (cells !== undefined) {
       if (language === 'java') {
         return res.status(400).json({
@@ -3104,49 +3177,32 @@ app.post('/api/execute', async (req, res, next) => {
         sources.push(src);
       }
 
-      const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'note-mate-exec-'));
-      try {
-        await fsp.writeFile(
-          path.join(dir, 'cells.json'),
-          JSON.stringify(sources.map((source) => ({ source }))),
-          'utf8',
-        );
-        // Python runs stage the notebook's repo files and run from the
-        // notebook's repo folder (absolute runner paths, so the staged
-        // CWD does not break the cells/results files).
-        const { cwd } = language === 'python'
-          ? await stageNotebookRepoFiles(dir, req.body?.notebook)
-          : { cwd: dir };
-        const runnerName = language === 'python' ? 'pythonRunner.py' : 'jsRunner.mjs';
-        const runnerPath = fileURLToPath(new URL(`./${runnerName}`, import.meta.url));
-        const cmd = language === 'python' ? 'python3' : 'node';
-        const run = await runCommand(
-          cmd,
-          [runnerPath, path.join(dir, 'cells.json'), path.join(dir, 'results.json')],
-          cwd, { MPLBACKEND: 'Agg' },
-        );
-        let parsed;
-        try {
-          parsed = JSON.parse(await fsp.readFile(path.join(dir, 'results.json'), 'utf8'));
-        } catch {
-          const err = new Error(
-            `execution runner failed: ${(run.stderr || run.stdout || 'no output').slice(0, 500)}`,
-          );
-          err.status = 500;
-          throw err;
+      if (language === 'python' && req.body?.notebook) {
+        const notebook = req.body.notebook;
+        if (req.body?.restart === true) pythonSessions.restartSession(notebook);
+        const results = [];
+        let sessionRestarted = false;
+        let stopped = false;
+        for (let i = 0; i < sources.length; i++) {
+          if (stopped) {
+            results.push({ stdout: '', stderr: '', exitCode: null, images: [], skipped: true });
+            continue;
+          }
+          const r = await pythonSessions.runCell(notebook, sources[i]);
+          if (r.sessionRestarted) sessionRestarted = true;
+          results.push({
+            stdout: r.stdout ?? '', stderr: r.stderr ?? '',
+            exitCode: r.exitCode ?? 1, images: r.images ?? [], skipped: false,
+          });
+          if (r.exitCode !== 0 && r.exitCode != null) stopped = true;
         }
-        if (!parsed || !Array.isArray(parsed.results) || parsed.results.length !== sources.length) {
-          const err = new Error('execution runner returned malformed results');
-          err.status = 500;
-          throw err;
-        }
-        return res.json({ results: parsed.results });
-      } finally {
-        await fsp.rm(dir, { recursive: true, force: true });
+        return res.json({ results, ...(sessionRestarted ? { sessionRestarted: true } : {}) });
       }
+      const results = await runOneShotCells(language, sources, req.body?.notebook ?? null);
+      return res.json({ results });
     }
 
-    // ---- single-cell mode (unchanged) ----
+    // ---- single-cell mode ----
     if (typeof code !== 'string' || !code.trim()) {
       return res.status(400).json({ error: 'code must be a non-empty string' });
     }
@@ -3154,19 +3210,32 @@ app.post('/api/execute', async (req, res, next) => {
       return res.status(400).json({ error: `code exceeds the ${MAX_CODE_BYTES / 1024}KB limit` });
     }
 
+    // Python with a notebook → its persistent session (ad-hoc, keeps
+    // context). Python with no notebook (a markdown code block) → a
+    // one-shot pythonRunner.py run of the single cell.
+    if (language === 'python') {
+      if (req.body?.notebook) {
+        const result = await pythonSessions.runCell(req.body.notebook, code);
+        return res.json({
+          stdout: result.stdout ?? '',
+          stderr: result.stderr ?? '',
+          exitCode: result.exitCode,
+          images: result.images ?? [],
+          ...(result.sessionRestarted ? { sessionRestarted: true } : {}),
+        });
+      }
+      const results = await runOneShotCells('python', [code], null);
+      const r = results[0];
+      return res.json({ stdout: r.stdout, stderr: r.stderr, exitCode: r.exitCode, images: r.images });
+    }
+
     const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'note-mate-exec-'));
     try {
-      // Python runs stage the notebook's repo files and run from the
-      // notebook's repo folder (absolute solution path, so the staged
-      // CWD does not break the file lookup).
-      const { cwd: runCwd } = language === 'python'
-        ? await stageNotebookRepoFiles(dir, req.body?.notebook)
-        : { cwd: dir };
+      // JavaScript/Java single-cell runs are one-shot and ignore the
+      // notebook context.
+      const runCwd = dir;
       let result;
-      if (language === 'python') {
-        await fsp.writeFile(path.join(dir, 'solution.py'), code, 'utf8');
-        result = await runCommand('python3', ['-u', path.join(dir, 'solution.py')], runCwd, { MPLBACKEND: 'Agg' });
-      } else if (language === 'javascript') {
+      if (language === 'javascript') {
         await fsp.writeFile(path.join(dir, 'solution.mjs'), code, 'utf8');
         result = await runCommand('node', [path.join(dir, 'solution.mjs')], dir);
       } else {
@@ -3177,9 +3246,7 @@ app.post('/api/execute', async (req, res, next) => {
           : compiled;
       }
 
-      // Collect any PNG files the code wrote (e.g. matplotlib plt.savefig).
-      // A staged Python run writes them to its repo folder (runCwd),
-      // not to the temp dir root.
+      // Collect any PNG files the code wrote.
       const images = [];
       try {
         const entries = await fsp.readdir(runCwd);

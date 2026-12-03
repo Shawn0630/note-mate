@@ -27,6 +27,9 @@
    - POST   /api/execute                      {language, cells:[{source}]}
                                               → {results:[{stdout, stderr, exitCode, images, skipped}]}
                                               (run-all: one shared session; java unsupported)
+                                              Python runs in a persistent per-notebook
+                                              session (ad-hoc Runs keep context); Run all
+                                              above sends {restart:true} to rebuild it first.
 */
 import * as pdfjsLib from './vendor/pdfjs/pdf.mjs';
 import {
@@ -6920,16 +6923,23 @@ async function runCode(language, code, notebook) {
 
 /* Run cells 0..N in one shared session; returns {results: [...]} aligned
    with the submitted cells. A cell that raises stops the run; later
-   results carry skipped: true. */
-async function runCells(language, sources, notebook) {
+   results carry skipped: true. {restart: true} (Run all above) restarts
+   the Python session first, then runs the cells in the fresh session. */
+async function runCells(language, sources, notebook, options = {}) {
   const body = { language, cells: sources.map((source) => ({ source })) };
   if (notebook) body.notebook = notebook;
+  if (options.restart) body.restart = true;
   return apiJson('/api/execute', 'POST', body);
 }
 
-/* Render {stdout, stderr, exitCode, images} into HTML. */
+/* Render {stdout, stderr, exitCode, images} into HTML. A run that found
+   its Python session restarted (timeout, crash, idle expiry) says so
+   up front — the earlier variables are gone. */
 function renderExecuteResult(result) {
   let html = '';
+  if (result.sessionRestarted) {
+    html += '<span class="run-stderr">Session restarted — variables from earlier cells were lost.</span>';
+  }
   if (result.stdout) html += esc(result.stdout);
   if (result.stderr) html += `<span class="run-stderr">${esc(result.stderr)}</span>`;
   if (result.exitCode != null && result.exitCode !== 0 && !result.stderr) {
@@ -7233,8 +7243,9 @@ function codeCellsUpTo(idx) {
    apply the per-cell results in place. Skipped cells (after an error)
    keep their previous outputs. Saves the notebook once at the end. All
    run buttons are disabled while a run-all is in flight so a concurrent
-   single-cell run cannot race the save. */
-async function runNotebookCells(list, statusEl) {
+   single-cell run cannot race the save. With {restart: true} (Run all
+   above) the Python session is restarted first. */
+async function runNotebookCells(list, statusEl, options = {}) {
   if (!list.length) return;
   const lang = state.activeNotebook?.metadata?.language_info?.name
     || state.activeNotebook?.metadata?.kernelspec?.language || 'python';
@@ -7242,7 +7253,7 @@ async function runNotebookCells(list, statusEl) {
   btns.forEach((b) => { b.disabled = true; });
   if (statusEl) statusEl.textContent = 'Running…';
   try {
-    const { results } = await runCells(lang, list.map(({ cell }) => nbCellSource(cell)), notebookExecuteContext());
+    const { results, sessionRestarted } = await runCells(lang, list.map(({ cell }) => nbCellSource(cell)), notebookExecuteContext(), options);
     let ran = 0;
     let failed = null;
     list.forEach(({ nbIndex, cell }, k) => {
@@ -7256,9 +7267,14 @@ async function runNotebookCells(list, statusEl) {
     });
     await saveNotebook();
     if (statusEl) {
+      // Only Python has a session to restart — JavaScript runs are
+      // one-shot, so Run all above there must not claim a restart.
+      const prefix = (options.restart && lang === 'python')
+        ? 'Restarted session, '
+        : (sessionRestarted ? 'Session restarted (variables lost), ' : '');
       statusEl.textContent = failed != null
-        ? `Stopped at cell ${failed + 1} (error)`
-        : `Ran ${ran} cell${ran === 1 ? '' : 's'}`;
+        ? `${prefix}Stopped at cell ${failed + 1} (error)`
+        : `${prefix}Ran ${ran} cell${ran === 1 ? '' : 's'}`;
     }
   } catch (err) {
     if (statusEl) statusEl.textContent = `Run failed: ${err.message}`;
@@ -8022,7 +8038,7 @@ function renderIpynbBody(body) {
         <div class="nb-cell-resize" data-cell-resize="${idx}" title="Drag to resize"><span aria-hidden="true">⋯</span></div>
         <div class="nb-cell-foot">
           <button type="button" class="run-btn" data-cell-run="${idx}">▶ Run</button>
-          ${lang === 'java' ? '' : `<button type="button" class="run-btn" data-cell-run-above="${idx}" title="Run this cell and every code cell above it in one shared session">▶ Run all above</button>`}
+          ${lang === 'java' ? '' : `<button type="button" class="run-btn" data-cell-run-above="${idx}" title="${lang === 'python' ? 'Restart the session, then run this cell and every code cell above it in a fresh session' : 'Run this cell and every code cell above it in one shared session'}">▶ Run all above</button>`}
           <span class="save-status" data-cell-status="${idx}"></span>
         </div>
         <div class="nb-output" data-cell-output="${idx}"></div>
@@ -8088,7 +8104,7 @@ function renderIpynbBody(body) {
           const btn = e.currentTarget;
           const status = $(`[data-cell-status="${idx}"]`, cellEl);
           btn.textContent = 'Running…';
-          await runNotebookCells(codeCellsUpTo(idx), status);
+          await runNotebookCells(codeCellsUpTo(idx), status, { restart: true });
           btn.textContent = '▶ Run all above';
         });
       }
@@ -8184,7 +8200,13 @@ function renderIpynbBody(body) {
 function outputsFromExecuteResult(result) {
   // Map {stdout, stderr, images} onto nbformat outputs without duplicating
   // text: stdout/stderr become stream outputs, images become display_data.
+  // A run that found its Python session restarted says so first, as a
+  // stderr stream, so the loss is visible in the cell and persists in
+  // the saved notebook.
   const outputs = [];
+  if (result.sessionRestarted) {
+    outputs.push({ output_type: 'stream', name: 'stderr', text: 'Session restarted — variables from earlier cells were lost.\n' });
+  }
   if (result.stdout) {
     outputs.push({ output_type: 'stream', name: 'stdout', text: result.stdout });
   }

@@ -19,7 +19,7 @@ const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'nm-materials-endpoints-'));
 process.env.DATA_DIR = tmp;
 process.env.LLM_ENV_FILE = path.join(tmp, 'no-such.env');
 
-const { default: app } = await import('../src/server.js');
+const { default: app, pythonSessions } = await import('../src/server.js');
 
 let server;
 let base;
@@ -154,6 +154,10 @@ before(async () => {
 });
 
 after(async () => {
+  // The fixture-repo execute test runs a notebook cell through a
+  // persistent python session: kill it or node --test never drains
+  // (the live session process keeps the event loop alive).
+  pythonSessions.closeAll();
   await new Promise((resolve) => server.close(resolve));
   await new Promise((resolve) => stubServer.close(resolve));
   await fs.rm(tmp, { recursive: true, force: true });
