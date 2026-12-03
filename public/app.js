@@ -56,6 +56,7 @@ import {
   ensureYoutubeApi, createVideoPlayer, youtubeEmbedUrlWithStart,
   YT_PLAYER_STATES, VIDEO_POSITION_SAVE_MS,
 } from './youtubePlayer.js';
+import { formatVideoSeconds } from './videoTime.js';
 import {
   imageMarkdownRef, appendImageEdit, embedAssetsInMarkdown,
 } from './pasteImage.js';
@@ -3342,6 +3343,10 @@ async function loadVideo(materialId) {
   saveVideoPosition();
   state.videoMaterialId = materialId;
   state.videoHasPlayed = false;
+  // The video switch is the chapter panel's business too: the active
+  // video row follows here, so the picker, restore and open paths all
+  // stay in sync without a render call at each site.
+  renderChapterPanel();
   markPositionEstablished(materialId);
   syncVideoPicker();
   // Persist the switch now (tab + video only — the seconds are saved by
@@ -4680,6 +4685,33 @@ function renderChapterPanel() {
   const sourceNote = state.activeSourceId
     ? `<p class="chapter-source">Source: ${esc(activeSourceLabel())}</p>` : '';
 
+  // Videos are chapters too: one row per video material, in project
+  // order, with its stored playback position as a suffix. Shared by
+  // both branches below (PDF outline mode and headings mode).
+  const videoRowsHtml = () => {
+    const videos = videoMaterialsList();
+    if (!videos.length) return '';
+    return `<h2>Videos</h2>` + videos.map((m) => {
+      const secs = videoStoredSeconds(m.id);
+      const isActive = state.videoMaterialId === m.id;
+      return `<button type="button" class="chapter-row chapter-video-row${isActive ? ' active' : ''}"
+          data-video="${esc(m.id)}">${esc(m.label || m.id)}${secs > 0 ? `<span class="chapter-page">${formatVideoSeconds(secs)}</span>` : ''}</button>`;
+    }).join('');
+  };
+  const bindVideoRows = () => {
+    $$('.chapter-video-row', panel).forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const mat = videoMaterialsList().find((mm) => String(mm.id) === String(btn.dataset.video));
+        if (!mat) return;
+        state.videoMaterialId = mat.id;
+        state.activeChapter = null; // drop the PDF/heading highlight
+        setLeftTab('video');
+        await ensureVideoLoaded(mat.id);
+        renderChapterPanel();
+      });
+    });
+  };
+
   if (kind === 'pdf' && state.outline.length) {
     // The manual chapterMap override ("Link to a note heading…") lives
     // behind the Edit links toggle: off by default the panel is clean
@@ -4708,14 +4740,14 @@ function renderChapterPanel() {
         </div>`;
       }
       return row;
-    }).join('');
+    }).join('') + videoRowsHtml();
 
     $('#edit-links-toggle', panel)?.addEventListener('click', () => {
       state.editChapterLinks = !state.editChapterLinks;
       renderChapterPanel();
     });
 
-    $$('.chapter-row', panel).forEach((btn) => {
+    $$('.chapter-row[data-chapter]', panel).forEach((btn) => {
       btn.addEventListener('click', () => {
         const ch = state.outline[Number(btn.dataset.chapter)];
         setActiveChapter(ch, { scrollNotebook: true, scrollPdf: true });
@@ -4735,6 +4767,7 @@ function renderChapterPanel() {
         renderChapterPanel();
       });
     });
+    bindVideoRows();
     return;
   }
 
@@ -4746,8 +4779,8 @@ function renderChapterPanel() {
           <button type="button" class="chapter-row${state.activeChapter === h.norm ? ' active' : ''}"
             data-heading="${i}">${esc(h.text)}</button>`).join('')
       : `<p class="chapter-empty">No headings yet — add a <code>## Heading</code>
-         to your note and it will show up here as navigation.</p>`);
-  $$('.chapter-row', panel).forEach((btn) => {
+         to your note and it will show up here as navigation.</p>`) + videoRowsHtml();
+  $$('.chapter-row[data-heading]', panel).forEach((btn) => {
     btn.addEventListener('click', () => {
       const h = headings[Number(btn.dataset.heading)];
       state.activeChapter = h.norm;
@@ -4756,6 +4789,7 @@ function renderChapterPanel() {
       scrollNotebookToHeading(h);
     });
   });
+  bindVideoRows();
 }
 
 function setActiveChapter(chapter, { scrollNotebook = false, scrollPdf = false } = {}) {
