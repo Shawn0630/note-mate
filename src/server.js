@@ -125,6 +125,64 @@ async function listNoteFiles(slug) {
   }
 }
 
+/* Repo-file tree for the Files directory: walk
+   data/projects/<slug>/repo-files/ (the imported course repos) into a
+   sorted recursive tree, so he can see the project's data/ files and
+   copy the exact relative path to write in code (e.g. data/names.txt).
+   `path` is the repo-relative POSIX path. Dirs sort before files,
+   alphabetical within each. Dot-entries (.git, .DS_Store, …) are hidden.
+   Caps: max depth 6, max 3000 entries — `truncated` is set when a cap
+   bites. Never throws: a missing repo-files dir is { repos: [] }. */
+const REPO_FILES_MAX_DEPTH = 6;
+const REPO_FILES_MAX_ENTRIES = 3000;
+
+async function listRepoFiles(slug) {
+  const base = resolveProjectPath(DATA_DIR, slug, 'repo-files');
+  const state = { count: 0, truncated: false };
+  async function walk(dir, depth, rel) {
+    if (state.count >= REPO_FILES_MAX_ENTRIES) { state.truncated = true; return []; }
+    let entries;
+    try {
+      entries = await fsp.readdir(dir, { withFileTypes: true });
+    } catch {
+      return [];
+    }
+    const visible = entries.filter((e) => !e.name.startsWith('.'));
+    if (!visible.length) return [];
+    if (depth > REPO_FILES_MAX_DEPTH) { state.truncated = true; return []; }
+    visible.sort((a, b) => ((b.isDirectory() ? 1 : 0) - (a.isDirectory() ? 1 : 0))
+      || a.name.localeCompare(b.name));
+    const children = [];
+    for (const e of visible) {
+      if (state.count >= REPO_FILES_MAX_ENTRIES) { state.truncated = true; break; }
+      state.count += 1;
+      const childPath = rel ? `${rel}/${e.name}` : e.name;
+      if (e.isDirectory()) {
+        children.push({
+          name: e.name, path: childPath, kind: 'dir',
+          children: await walk(path.join(dir, e.name), depth + 1, childPath),
+        });
+      } else if (e.isFile()) {
+        children.push({ name: e.name, path: childPath, kind: 'file' });
+      }
+      // Anything else (symlinks, sockets, …) is skipped silently.
+    }
+    return children;
+  }
+  let repos;
+  try {
+    repos = await fsp.readdir(base, { withFileTypes: true });
+  } catch {
+    return { repos: [], truncated: false };
+  }
+  const out = [];
+  for (const e of repos.filter((r) => r.isDirectory() && !r.name.startsWith('.'))
+    .sort((a, b) => a.name.localeCompare(b.name))) {
+    out.push({ name: e.name, children: await walk(path.join(base, e.name), 1, '') });
+  }
+  return { repos: out, truncated: state.truncated };
+}
+
 /* Best-effort language of a stored notebook (metadata language_info /
    kernelspec) for the Files directory's tag — null when the file is
    unreadable or names no language. Never throws. */
@@ -611,6 +669,19 @@ app.get('/api/projects/:slug', async (req, res, next) => {
       materials: project.materials ?? [],
       noteFiles: await listNoteFiles(req.params.slug),
     });
+  } catch (err) {
+    if (err.code === 'ENOENT') return res.status(404).json({ error: 'project not found' });
+    next(err);
+  }
+});
+
+// Repo-file tree for the Files directory (see listRepoFiles). 404 when
+// the project does not exist; a project with no repo-files dir is
+// { repos: [] }, never an error.
+app.get('/api/projects/:slug/repo-files', async (req, res, next) => {
+  try {
+    await readProject(req.params.slug);
+    res.json(await listRepoFiles(req.params.slug));
   } catch (err) {
     if (err.code === 'ENOENT') return res.status(404).json({ error: 'project not found' });
     next(err);

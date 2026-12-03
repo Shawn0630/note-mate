@@ -367,6 +367,13 @@ const state = {
   activeTabKind: 'note',
   activeLab: null,      // {chapter, name} when a lab tab is active
   labsOpenChapters: {}, // chapter -> true when its group is expanded in the + menu (shared with the Files directory)
+  // Repo files (imported course repos under repo-files/, from GET
+  // .../repo-files): the tree in the Files directory, so he can see the
+  // project's data/ files and copy the exact relative path to write in
+  // code. Session-only; expanded dirs keyed by `repo/path`.
+  repoFiles: [],         // [{name, children}]
+  repoFilesTruncated: false,
+  repoFilesOpen: {},     // `repo/path` -> true when expanded
   // Sections (Manage page): user-addable groups of static notebooks from
   // project.json `sections[]`. The Labs section is one section among
   // others. Section notebooks open as tabs like labs: activeTabKind
@@ -466,6 +473,9 @@ function resetReaderState() {
   state.activeTabKind = 'note';
   state.activeLab = null;
   state.labsOpenChapters = {};
+  state.repoFiles = [];
+  state.repoFilesTruncated = false;
+  state.repoFilesOpen = {};
   state.sections = [];
   state.sectionTabs = [];
   state.activeSection = null;
@@ -2208,6 +2218,17 @@ async function openProject(slug) {
   } catch {
     state.labs = [];
   }
+
+  // Repo files for the Files directory: fire-and-forget — the tree
+  // shows when it arrives, and a slow or missing tree never blocks
+  // opening the project. The slug guard drops a stale response if he
+  // switched projects meanwhile.
+  apiGet(`/api/projects/${encodeURIComponent(slug)}/repo-files`).then((data) => {
+    if (state.project?.slug !== slug) return;
+    state.repoFiles = Array.isArray(data?.repos) ? data.repos : [];
+    state.repoFilesTruncated = !!data?.truncated;
+    refreshFilesLists();
+  }).catch(() => { /* leave the repo-files state empty */ });
 
   // Open tabs: restored from the last session — owned notes, lab tabs,
   // section tabs, and which tab was active (hiding a tab sticks);
@@ -5484,6 +5505,73 @@ function sectionNotebookRow(section, entry) {
   });
 }
 
+/* Copy a repo-relative path (e.g. data/names.txt) — the exact string to
+   write in code. Clipboard API first; the textarea + execCommand route
+   covers insecure contexts where it is unavailable. */
+async function copyRepoFilePath(repoPath) {
+  let ok = false;
+  try {
+    await navigator.clipboard.writeText(repoPath);
+    ok = true;
+  } catch { /* fall through to the textarea route */ }
+  if (!ok) {
+    const ta = document.createElement('textarea');
+    ta.value = repoPath;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    try { ok = document.execCommand('copy'); } catch { /* ignore */ }
+    ta.remove();
+  }
+  setSaveStatus(ok ? `Copied ${repoPath}` : `Could not copy ${repoPath}`, ok ? '' : 'error');
+}
+
+/* Files under a repo tree (recursively) — the count badge on a
+   multi-repo group head. */
+function repoFileCount(nodes) {
+  return (nodes || []).reduce((n, c) => n
+    + (c.kind === 'file' ? 1 : 0)
+    + (c.children ? repoFileCount(c.children) : 0), 0);
+}
+
+/* One level of a repo tree: dirs are collapsible rows (▸/▾, indented by
+   depth), files are plain rows whose click copies the repo-relative
+   path. `key` prefixes the open-state keys so two repos never share one. */
+function renderRepoFileNodes(list, key, nodes, depth) {
+  (nodes || []).forEach((node) => {
+    if (node.kind === 'dir') {
+      const nodeKey = `${key}/${node.path}`;
+      const open = !!state.repoFilesOpen[nodeKey];
+      const row = filesRow({
+        label: `${open ? '▾' : '▸'} ${node.name}`,
+        title: node.path,
+        active: false,
+        deletable: false,
+        name: node.path,
+        onOpen: () => {
+          state.repoFilesOpen[nodeKey] = !open;
+          refreshFilesLists();
+        },
+      });
+      row.style.setProperty('--files-depth', depth);
+      list.appendChild(row);
+      if (open) renderRepoFileNodes(list, key, node.children, depth + 1);
+    } else {
+      const row = filesRow({
+        label: node.name,
+        title: node.path,
+        active: false,
+        deletable: false,
+        name: node.path,
+        onOpen: () => copyRepoFilePath(node.path),
+      });
+      row.style.setProperty('--files-depth', depth);
+      list.appendChild(row);
+    }
+  });
+}
+
 function renderFilesList(host) {
   host.innerHTML = '';
   const list = document.createElement('div');
@@ -5600,6 +5688,44 @@ function renderFilesList(host) {
     });
     flat.forEach((f) => list.appendChild(sectionNotebookRow(section, f)));
   });
+
+  // Repo files: the imported course repos (data/projects/<slug>/repo-files/).
+  // One repo → its entries directly under the header; several repos →
+  // one collapsible group per repo, closed by default. A file click
+  // copies its repo-relative path, the exact string to write in code.
+  const repos = state.repoFiles || [];
+  if (repos.length) {
+    list.appendChild(filesSection('Repo files'));
+    repos.forEach((repo) => {
+      const children = Array.isArray(repo.children) ? repo.children : [];
+      if (repos.length === 1) {
+        renderRepoFileNodes(list, repo.name, children, 0);
+        return;
+      }
+      const open = !!state.repoFilesOpen[repo.name];
+      const head = document.createElement('button');
+      head.type = 'button';
+      head.className = 'files-group-head';
+      const headLabel = document.createElement('span');
+      headLabel.textContent = `${open ? '▾' : '▸'} ${repo.name}`;
+      const headCount = document.createElement('span');
+      headCount.className = 'files-count';
+      headCount.textContent = String(repoFileCount(children));
+      head.append(headLabel, headCount);
+      head.addEventListener('click', () => {
+        state.repoFilesOpen[repo.name] = !open;
+        refreshFilesLists();
+      });
+      list.appendChild(head);
+      if (open) renderRepoFileNodes(list, repo.name, children, 1);
+    });
+    if (state.repoFilesTruncated) {
+      const note = document.createElement('div');
+      note.className = 'files-truncated';
+      note.textContent = 'List truncated';
+      list.appendChild(note);
+    }
+  }
   host.appendChild(list);
 }
 
