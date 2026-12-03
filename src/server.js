@@ -2906,14 +2906,57 @@ app.post('/api/complete', async (req, res, next) => {
 // ---- Inline ghost completion (LLM, Python only) ----
 // POST /api/inline-suggest {language, code, line, column} → {suggestion}:
 // the rest of the current line after the cursor, for the editor's ghost
-// text. Same validation as /api/complete. The model is asked to complete
-// ONLY the current line; the reply is reduced to its first line, fences
+// text. Same validation as /api/complete. Local first: Ollama on the Mac
+// host (fill-in-the-middle — the ghost cursor has code on both sides),
+// Gemini as the fallback when Ollama is unavailable, slow, or returns
+// nothing. The model reply is reduced to its first line, fences
 // stripped, with the already-typed prefix removed when the model echoed
 // the whole line. A suggestion must never break typing: an unconfigured
 // LLM, a timeout and any failure degrade to {suggestion: ''} (logged)
 // instead of an error status — and these keystroke-level calls are NOT
 // written to the AI calls log (generateText is called without opts.log).
 const INLINE_SUGGEST_TIMEOUT_MS = 8000;
+// Ollama knobs, read at request time (not module load) so tests can
+// override them. The container reaches the Mac host via
+// host.docker.internal on Docker Desktop for Mac.
+const OLLAMA_DEFAULT_HOST = 'http://host.docker.internal:11434';
+const OLLAMA_DEFAULT_MODEL = 'qwen2.5-coder:1.5b-base';
+const INLINE_SUGGEST_OLLAMA_TIMEOUT_MS_DEFAULT = 2000;
+
+function ollamaTimeoutMs() {
+  const n = Number(process.env.INLINE_SUGGEST_OLLAMA_TIMEOUT_MS);
+  return Number.isFinite(n) && n > 0 ? n : INLINE_SUGGEST_OLLAMA_TIMEOUT_MS_DEFAULT;
+}
+
+/* One Ollama fill-in-the-middle call: the middle text the base model
+   generates, or null when anything fails (timeout, network error,
+   non-200, malformed body). Never throws — the caller falls back to
+   Gemini. */
+async function suggestFromOllama(before, after) {
+  const host = (process.env.OLLAMA_HOST || OLLAMA_DEFAULT_HOST).replace(/\/$/, '');
+  const model = process.env.OLLAMA_MODEL || OLLAMA_DEFAULT_MODEL;
+  const prompt = `<|fim_prefix|>${before}<|fim_suffix|>${after}<|fim_middle|>`;
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), ollamaTimeoutMs());
+  try {
+    const res = await fetch(`${host}/api/generate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model, prompt, stream: false, raw: true,
+        options: { temperature: 0, num_predict: 40, stop: ['\n'] },
+      }),
+      signal: ctl.signal,
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return typeof data?.response === 'string' ? data.response : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /* First line of the model's reply, fences stripped; the already-typed
    line prefix removed when the model echoed the whole line. */
@@ -2947,6 +2990,18 @@ app.post('/api/inline-suggest', async (req, res, next) => {
 
     const prefix = lines[line - 1].slice(0, column);
     const before = lines.slice(0, line - 1).join('\n') + (line > 1 ? '\n' : '') + prefix;
+    // The code after the cursor (rest of the line + following lines,
+    // capped) is the FIM suffix — the ghost cursor has code on both sides.
+    const restOfLine = lines[line - 1].slice(column);
+    const following = lines.slice(line).join('\n');
+    const after = (restOfLine + (following ? `\n${following}` : '')).slice(0, 500);
+    // Local first: Ollama on the Mac host. An empty cleaned suggestion
+    // counts as no answer and falls through to Gemini too.
+    const ollamaRaw = await suggestFromOllama(before, after);
+    if (ollamaRaw != null) {
+      const suggestion = cleanInlineSuggestion(ollamaRaw, prefix);
+      if (suggestion) return res.json({ suggestion });
+    }
     const prompt = `Complete the current line of Python code. Return ONLY the text that continues the line after the cursor — no explanation, no markdown fences, no extra lines of code.\n\nCode before the cursor:\n\`\`\`python\n${before}\n\`\`\``;
     let raw;
     try {
