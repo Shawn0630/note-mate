@@ -5381,6 +5381,13 @@ function renderNotebookPane() {
     if (input) { sizeNoteTabInput(input); input.focus(); input.select(); }
   }
 
+  // The Files directory lists state.notes (Notes + Notebooks groups),
+  // and every path that changes state.notes — create notebook/note,
+  // delete, rename, arm-delete — renders this pane. Refresh the
+  // directory here, once, so a new file shows immediately instead of
+  // waiting for a full view re-render (reload / project switch).
+  refreshFilesLists();
+
   renderNotebookBody();
 }
 
