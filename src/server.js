@@ -2705,9 +2705,31 @@ async function copyTree(src, dest) {
     notebook's relative open() calls resolve exactly as in the repo
     (e.g. a notebook in 002_makemore_Bigrams opening
     '../data/names.txt' finds repo-files/<repo>/data/names.txt).
+    A notebook with no repo of its own (e.g. one he created himself in
+    a project that imported a repo) falls back to the project's single
+    repo when there is exactly one (see stageSingleProjectRepo): it
+    runs at the repo root, so repo-root-relative paths resolve
+    (open('data/names.txt')).
     Returns {cwd} (the temp dir itself when there is nothing to
     stage). Never throws: a staging failure just runs without the
     files. */
+async function stageSingleProjectRepo(dir, slug) {
+  const fallback = { cwd: dir };
+  try {
+    const repoFilesDir = resolveProjectPath(DATA_DIR, slug, 'repo-files');
+    const entries = await fsp.readdir(repoFilesDir, { withFileTypes: true });
+    const repos = entries.filter((e) => e.isDirectory()).map((e) => e.name);
+    // Exactly one repo: unambiguous — stage it at the temp root and
+    // run there. Zero repos (nothing to read) or several (no single
+    // obvious root) keep the old empty-dir behaviour: nothing guessed.
+    if (repos.length !== 1) return fallback;
+    await copyTree(path.join(repoFilesDir, repos[0]), dir);
+    return { cwd: dir };
+  } catch {
+    return fallback;
+  }
+}
+
 async function stageNotebookRepoFiles(dir, notebook) {
   const fallback = { cwd: dir };
   try {
@@ -2721,7 +2743,7 @@ async function stageNotebookRepoFiles(dir, notebook) {
       entry = (s.notebooks ?? []).find((n) => n.path === notebook.path && n.repoId && n.repoPath);
       if (entry) break;
     }
-    if (!entry) return fallback;
+    if (!entry) return stageSingleProjectRepo(dir, notebook.slug);
     const repoDir = resolveProjectPath(DATA_DIR, notebook.slug, 'repo-files', entry.repoId);
     let stat;
     try {
