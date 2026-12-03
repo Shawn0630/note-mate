@@ -7138,8 +7138,23 @@ function syncCodeHighlight(ta) {
   const pre = $('.nb-code-hl', wrap);
   const code = pre && $('code', pre);
   if (!pre || !code) return;
-  const html = highlightCodeHtml(ta.value, notebookLanguage());
-  code.innerHTML = html === null ? esc(ta.value) : html;
+  // A live ghost is painted right after the caret: the highlighted text
+  // before the caret, the dimmed ghost span, then the highlighted text
+  // after it. The two halves are highlighted separately — no attempt is
+  // made to map a character offset into already-highlighted HTML.
+  const ghost = nbGhostFor(ta);
+  if (ghost !== null) {
+    const offset = nbGhostState.offset;
+    const lang = notebookLanguage();
+    const before = highlightCodeHtml(ta.value.slice(0, offset), lang);
+    const after = highlightCodeHtml(ta.value.slice(offset), lang);
+    code.innerHTML = (before === null ? esc(ta.value.slice(0, offset)) : before)
+      + `<span class="nb-ghost">${esc(ghost)}</span>`
+      + (after === null ? esc(ta.value.slice(offset)) : after);
+  } else {
+    const html = highlightCodeHtml(ta.value, notebookLanguage());
+    code.innerHTML = html === null ? esc(ta.value) : html;
+  }
   if (ta.value.endsWith('\n')) code.innerHTML += '\n';
   pre.scrollTop = ta.scrollTop;
   pre.scrollLeft = ta.scrollLeft;
@@ -7549,6 +7564,7 @@ function scheduleNbComplete(ta, cell, idx) {
 }
 
 function openNbComplete(ta, cell, idx, items) {
+  clearNbGhost(ta); // the popup replaces the ghost
   const pre = nbCompletePrefix(ta);
   const p = (pre ? pre.prefix : '').toLowerCase();
   const filtered = items.filter((it) => String(it.name || '').toLowerCase().startsWith(p));
@@ -7683,31 +7699,228 @@ function attachNbComplete(ta, cell, idx) {
   ta.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key === ' ') {
       e.preventDefault();
+      clearNbGhost(ta);
       requestNbComplete(ta, cell, idx);
       return;
     }
     const st = nbCompleteState;
-    if (!st || st.ta !== ta) return;
-    if (e.key === 'ArrowDown') {
+    if (st && st.ta === ta) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        st.sel = Math.min(st.sel + 1, st.filtered.length - 1);
+        renderNbCompleteRows();
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        st.sel = Math.max(st.sel - 1, 0);
+        renderNbCompleteRows();
+      } else if (e.key === 'Enter' || e.key === 'Tab') {
+        e.preventDefault();
+        const item = st.filtered[st.sel];
+        if (item) acceptNbComplete(item);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        closeNbComplete();
+      }
+      return;
+    }
+    // No popup for this textarea: Escape dismisses a ghost only, Tab
+    // accepts a ghost, otherwise Tab indents (Shift+Tab outdents).
+    // Before this, Tab fell through to the browser default (focus moved
+    // to the Run button) — the "Tab doesn't work" complaint.
+    if (e.key === 'Escape' && nbGhostFor(ta)) {
       e.preventDefault();
-      st.sel = Math.min(st.sel + 1, st.filtered.length - 1);
-      renderNbCompleteRows();
-    } else if (e.key === 'ArrowUp') {
+      clearNbGhost(ta);
+      return;
+    }
+    if (e.key === 'Tab') {
       e.preventDefault();
-      st.sel = Math.max(st.sel - 1, 0);
-      renderNbCompleteRows();
-    } else if (e.key === 'Enter' || e.key === 'Tab') {
-      e.preventDefault();
-      const item = st.filtered[st.sel];
-      if (item) acceptNbComplete(item);
-    } else if (e.key === 'Escape') {
-      e.preventDefault();
-      closeNbComplete();
+      if (acceptNbGhost(ta)) return;
+      indentNbSelection(ta, e.shiftKey);
     }
   });
   // Delayed close: a mousedown on a popup row still lands first.
   ta.addEventListener('blur', () => {
     setTimeout(() => { if (document.activeElement !== ta) closeNbComplete(); }, 150);
+  });
+}
+
+/* ---------------- Tab indentation (every cell editor) ---------------- */
+// Tab inserts 4 spaces at the caret (replacing a single-line selection);
+// when the selection spans lines, every selected line is indented by 4
+// spaces and the selection keeps covering the same text. Shift+Tab
+// removes up to 4 leading spaces per selected line. After the edit an
+// 'input' event is dispatched so autosave + highlight + auto-grow run,
+// exactly like typing.
+function indentNbSelection(ta, outdent) {
+  const value = ta.value;
+  const start = ta.selectionStart;
+  const end = ta.selectionEnd;
+  const startLineStart = value.lastIndexOf('\n', start - 1) + 1;
+  // The line the selection ends on — when end sits exactly at a line
+  // start, that line is not part of the selection.
+  const endLineStart = end > start ? value.lastIndexOf('\n', end - 1) + 1 : startLineStart;
+  if (startLineStart === endLineStart) {
+    if (!outdent) {
+      ta.value = value.slice(0, start) + '    ' + value.slice(end);
+      ta.selectionStart = ta.selectionEnd = start + 4;
+    } else {
+      const m = /^ {1,4}/.exec(value.slice(startLineStart));
+      if (!m) return;
+      const n = m[0].length;
+      ta.value = value.slice(0, startLineStart) + value.slice(startLineStart + n);
+      const ns = Math.max(startLineStart, start - n);
+      ta.selectionStart = ns;
+      ta.selectionEnd = Math.max(ns, end - n);
+    }
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+    return;
+  }
+  // Multi-line: every line start strictly before `end` is selected.
+  const lineStarts = [];
+  for (let p = startLineStart; p < end; p = value.indexOf('\n', p) + 1) {
+    lineStarts.push(p);
+    if (value.indexOf('\n', p) === -1) break;
+  }
+  if (!lineStarts.length) return;
+  let text = value;
+  let removedTotal = 0;
+  let removedBeforeStart = 0;
+  // Last line first, so earlier line offsets stay valid.
+  for (let i = lineStarts.length - 1; i >= 0; i--) {
+    const p = lineStarts[i];
+    if (!outdent) {
+      text = text.slice(0, p) + '    ' + text.slice(p);
+    } else {
+      const m = /^ {1,4}/.exec(text.slice(p));
+      if (!m) continue;
+      const n = m[0].length;
+      text = text.slice(0, p) + text.slice(p + n);
+      removedTotal += n;
+      if (i === 0) removedBeforeStart = n;
+    }
+  }
+  ta.value = text;
+  if (!outdent) {
+    ta.selectionStart = start + 4;
+    ta.selectionEnd = end + 4 * lineStarts.length;
+  } else {
+    const ns = Math.max(lineStarts[0], start - removedBeforeStart);
+    ta.selectionStart = ns;
+    ta.selectionEnd = Math.max(ns, end - removedTotal);
+  }
+  ta.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
+/* ---------------- inline ghost completion (LLM, Python only) ---------------- */
+// Ghost text: the rest of the current line, suggested by the LLM and shown
+// dimmed right after the caret in the highlight overlay. The textarea
+// value never holds the ghost — it lives only in nbGhostState and is
+// painted by syncCodeHighlight, which re-validates it on every render
+// (caret still at the ghost offset, text before it unchanged); any edit,
+// caret move or blur drops it. Tab accepts it; Escape dismisses it.
+const NB_GHOST_DEBOUNCE_MS = 600;
+let nbGhostState = null; // {ta, cell, idx, text, offset, before}
+let nbGhostTimer = null;
+let nbGhostSeq = 0; // bumped on cancel/request: stale responses are ignored
+let nbGhostSuppressNext = false; // set by a Tab-accept: its input event must not re-request
+
+// The live ghost for this textarea, or null (a stale one is dropped).
+function nbGhostFor(ta) {
+  const g = nbGhostState;
+  if (!g || g.ta !== ta) return null;
+  if (ta.selectionStart !== g.offset || ta.selectionEnd !== g.offset) { nbGhostState = null; return null; }
+  if (ta.value.slice(0, g.offset) !== g.before) { nbGhostState = null; return null; }
+  return g.text;
+}
+
+function clearNbGhost(ta) {
+  const had = nbGhostState !== null || nbGhostTimer !== null;
+  if (nbGhostTimer) { clearTimeout(nbGhostTimer); nbGhostTimer = null; }
+  nbGhostSeq++;
+  if (nbGhostState && nbGhostState.ta === ta) nbGhostState = null;
+  if (had && ta && ta.isConnected) syncCodeHighlight(ta);
+}
+
+function scheduleNbGhost(ta, cell, idx) {
+  if (nbGhostTimer) clearTimeout(nbGhostTimer);
+  nbGhostTimer = setTimeout(() => { nbGhostTimer = null; requestNbGhost(ta, cell, idx); }, NB_GHOST_DEBOUNCE_MS);
+}
+
+async function requestNbGhost(ta, cell, idx) {
+  const mySeq = ++nbGhostSeq;
+  if (!ta.isConnected || document.activeElement !== ta) return;
+  // Only at the end of the line's typed content, with the Jedi popup
+  // closed and no ghost already showing.
+  if (ta.selectionStart !== ta.selectionEnd) return;
+  const pos = ta.selectionStart;
+  if (pos < ta.value.length && ta.value[pos] !== '\n') return;
+  if (nbCompleteState && nbCompleteState.ta === ta) return;
+  if (nbGhostFor(ta)) return;
+  const nb = state.activeNotebook;
+  if (!nb || !nb.cells) return;
+  const { code, cellStart } = nbCompletionContext(nb.cells, idx, ta.value);
+  const { line, column } = nbCursorPos(code, cellStart + ta.selectionStart);
+  let data;
+  try {
+    data = await apiJson('/api/inline-suggest', 'POST', { language: 'python', code, line, column });
+  } catch { return; } // a suggestion never breaks typing
+  if (mySeq !== nbGhostSeq) return; // superseded or cancelled meanwhile
+  if (!ta.isConnected || document.activeElement !== ta) return;
+  if (ta.selectionStart !== pos || ta.selectionEnd !== pos) return; // caret moved on
+  if (nbCompleteState && nbCompleteState.ta === ta) return; // popup opened meanwhile
+  const text = typeof data?.suggestion === 'string' ? data.suggestion : '';
+  if (!text) return;
+  nbGhostState = { ta, cell, idx, text, offset: pos, before: ta.value.slice(0, pos) };
+  syncCodeHighlight(ta);
+}
+
+// Insert the ghost at the caret. Returns false when there is none.
+function acceptNbGhost(ta) {
+  const text = nbGhostFor(ta);
+  if (!text) return false;
+  const pos = nbGhostState.offset;
+  nbGhostState = null;
+  if (nbGhostTimer) { clearTimeout(nbGhostTimer); nbGhostTimer = null; }
+  nbGhostSeq++; // cancel any in-flight request
+  ta.value = ta.value.slice(0, pos) + text + ta.value.slice(pos);
+  ta.selectionStart = ta.selectionEnd = pos + text.length;
+  // The input event drives autosave + highlight like typing; suppress
+  // the re-request it would otherwise schedule — the accept itself must
+  // not immediately ask for the next chunk.
+  nbGhostSuppressNext = true;
+  ta.dispatchEvent(new Event('input', { bubbles: true }));
+  return true;
+}
+
+// Wire ghost completion onto one Python code-cell textarea. The input
+// listener runs after the main + completion ones: the highlight already
+// re-painted (dropping a stale ghost), so this only cancels in-flight
+// requests and re-arms the idle timer.
+function attachNbGhost(ta, cell, idx) {
+  ta.addEventListener('input', () => {
+    nbGhostSeq++;
+    if (nbGhostTimer) { clearTimeout(nbGhostTimer); nbGhostTimer = null; }
+    nbGhostState = null;
+    if (nbGhostSuppressNext) { nbGhostSuppressNext = false; return; }
+    scheduleNbGhost(ta, cell, idx);
+  });
+  // A caret move with no edit leaves no input event — drop the ghost so
+  // it never sits at a stale position.
+  ta.addEventListener('keyup', (e) => {
+    if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'].includes(e.key)) clearNbGhost(ta);
+  });
+  ta.addEventListener('click', () => clearNbGhost(ta));
+  ta.addEventListener('blur', () => clearNbGhost(ta));
+}
+
+/* Tab indentation for editor textareas without completion: code cells
+   that are not Python, and markdown cell editors. (Python cells get the
+   same behaviour inside attachNbComplete, after popup/ghost accept.) */
+function attachNbTabIndent(ta) {
+  ta.addEventListener('keydown', (e) => {
+    if (e.key !== 'Tab') return;
+    e.preventDefault();
+    indentNbSelection(ta, e.shiftKey);
   });
 }
 
@@ -7775,6 +7988,7 @@ function renderIpynbBody(body) {
       ta.dataset.cellIdx = String(idx);
       attachCellResize($('.nb-cell-resize', editorWrap), ta, cell);
       ta.addEventListener('input', () => autoGrowCellEditor(ta));
+      attachNbTabIndent(ta); // Tab indents here too, not just code cells
       editBtn.addEventListener('click', () => {
         const editing = editorWrap.hidden;
         editorWrap.hidden = !editing;
@@ -7841,9 +8055,10 @@ function renderIpynbBody(body) {
       ta.addEventListener('blur', () => { commitNbEdit(cell); saveNotebook(); });
       ta.addEventListener('focus', () => { state.editorFocused = true; nbEditBaselines.begin(cell, nbCellSource(cell)); });
       ta.addEventListener('blur', () => { state.editorFocused = false; });
-      // Python code completion (Jedi-backed popup); other languages
-      // have no engine for this yet.
-      if (lang === 'python') attachNbComplete(ta, cell, idx);
+      // Python code completion (Jedi-backed popup) + inline ghost; other
+      // languages have no engine for these yet, but Tab still indents.
+      if (lang === 'python') { attachNbComplete(ta, cell, idx); attachNbGhost(ta, cell, idx); }
+      else attachNbTabIndent(ta);
       renderCellOutputs($(`[data-cell-output="${idx}"]`, cellEl), cell);
       $(`[data-cell-run="${idx}"]`, cellEl).addEventListener('click', async (e) => {
         const btn = e.currentTarget;

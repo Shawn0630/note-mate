@@ -1118,6 +1118,9 @@ input[type="text"].note-tab-input {
   pointer-events: none;
 }
 .nb-code-hl code { font: inherit; }
+/* Inline ghost completion: the suggested rest of the line, dimmed so it
+   reads as a suggestion against the dark overlay in both app themes. */
+.nb-ghost { color: #9a9a9a; }
 /* The editor is transparent so the highlight shows through; the caret
    stays visible. display: block matters: a textarea is inline-block by
    default, and the wrapper's line box would add ~6px of descender space

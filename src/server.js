@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { slugify, resolveProjectPath, parseNotebook, extractYoutubeVideoId } from './util.js';
 import { extractPdfText } from './pdftext.js';
 import { extractPdfOutline } from './pdfOutline.js';
-import { proposeProjectData, LLM_NOT_CONFIGURED, listModels, isAllowedModel } from './llm.js';
+import { proposeProjectData, generateText, LLM_NOT_CONFIGURED, listModels, isAllowedModel } from './llm.js';
 import { validateProposal } from './aiImport.js';
 import {
   proposeMaterials, validateMaterialsProposal, normalizeMaterialsProposal,
@@ -2898,6 +2898,75 @@ app.post('/api/complete', async (req, res, next) => {
     } finally {
       await fsp.rm(dir, { recursive: true, force: true });
     }
+  } catch (err) {
+    next(err);
+  }
+});
+
+// ---- Inline ghost completion (LLM, Python only) ----
+// POST /api/inline-suggest {language, code, line, column} → {suggestion}:
+// the rest of the current line after the cursor, for the editor's ghost
+// text. Same validation as /api/complete. The model is asked to complete
+// ONLY the current line; the reply is reduced to its first line, fences
+// stripped, with the already-typed prefix removed when the model echoed
+// the whole line. A suggestion must never break typing: an unconfigured
+// LLM, a timeout and any failure degrade to {suggestion: ''} (logged)
+// instead of an error status — and these keystroke-level calls are NOT
+// written to the AI calls log (generateText is called without opts.log).
+const INLINE_SUGGEST_TIMEOUT_MS = 8000;
+
+/* First line of the model's reply, fences stripped; the already-typed
+   line prefix removed when the model echoed the whole line. */
+export function cleanInlineSuggestion(raw, prefix) {
+  const lines = String(raw ?? '').split('\n');
+  const first = (lines.find((l) => l.trim() && !l.trim().startsWith('```')) || '').replace(/\s+$/, '');
+  if (!first) return '';
+  if (prefix && first.startsWith(prefix)) return first.slice(prefix.length).replace(/\s+$/, '');
+  return first;
+}
+
+app.post('/api/inline-suggest', async (req, res, next) => {
+  try {
+    const { language, code, line, column } = req.body ?? {};
+    if (language !== 'python') {
+      return res.status(400).json({ error: 'language must be python' });
+    }
+    if (typeof code !== 'string' || !code.trim()) {
+      return res.status(400).json({ error: 'code must be a non-empty string' });
+    }
+    if (Buffer.byteLength(code, 'utf8') > MAX_CODE_BYTES) {
+      return res.status(400).json({ error: `code exceeds the ${MAX_CODE_BYTES / 1024}KB limit` });
+    }
+    const lines = code.split('\n');
+    if (!Number.isInteger(line) || line < 1 || line > lines.length) {
+      return res.status(400).json({ error: 'line must be a 1-based line in code' });
+    }
+    if (!Number.isInteger(column) || column < 0 || column > lines[line - 1].length) {
+      return res.status(400).json({ error: 'column must be within its line' });
+    }
+
+    const prefix = lines[line - 1].slice(0, column);
+    const before = lines.slice(0, line - 1).join('\n') + (line > 1 ? '\n' : '') + prefix;
+    const prompt = `Complete the current line of Python code. Return ONLY the text that continues the line after the cursor — no explanation, no markdown fences, no extra lines of code.\n\nCode before the cursor:\n\`\`\`python\n${before}\n\`\`\``;
+    let raw;
+    try {
+      raw = await Promise.race([
+        generateText(prompt),
+        new Promise((resolve) => setTimeout(() => resolve(null), INLINE_SUGGEST_TIMEOUT_MS)),
+      ]);
+      if (raw == null) {
+        console.error('inline-suggest timed out');
+        return res.json({ suggestion: '' });
+      }
+    } catch (err) {
+      if (err && err.code === LLM_NOT_CONFIGURED) {
+        console.error('inline-suggest: LLM not configured');
+        return res.json({ suggestion: '' });
+      }
+      console.error('inline-suggest failed:', String((err && err.message) || err).slice(0, 500));
+      return res.json({ suggestion: '' });
+    }
+    return res.json({ suggestion: cleanInlineSuggestion(raw, prefix) });
   } catch (err) {
     next(err);
   }
