@@ -47,8 +47,10 @@ export function deleteUndoEntry({ cell, index }) {
 
 /** A Code AI pinned Apply: snapshot the cell (and the pin) before it is
     replaced in place. `msgIndex` is the proposal's index in its thread,
-    so undo can return the card to its pre-Apply state. */
-export function replaceUndoEntry({ msgIndex, cell, prevSource, prevOutputs, prevExecutionCount, prevTarget }) {
+    so undo can return the card to its pre-Apply state. `thread` names the
+    AI thread that made the Apply ('md' for Markdown AI; absent means the
+    Code AI thread) — undo restores the pin and the card on that thread. */
+export function replaceUndoEntry({ msgIndex, cell, prevSource, prevOutputs, prevExecutionCount, prevTarget, thread }) {
   return {
     kind: 'replace', msgIndex, cell,
     prevSource: normalizeCellSource(prevSource),
@@ -57,12 +59,13 @@ export function replaceUndoEntry({ msgIndex, cell, prevSource, prevOutputs, prev
     prevOutputs: JSON.parse(JSON.stringify(prevOutputs ?? [])),
     prevExecutionCount: prevExecutionCount ?? null,
     prevTarget: prevTarget ? { ...prevTarget } : null,
+    ...(thread ? { thread } : {}),
   };
 }
 
 /** A Code AI unpinned Apply: the appended cell, plus its proposal index. */
-export function appendUndoEntry({ msgIndex, cell }) {
-  return { kind: 'append', msgIndex, cell };
+export function appendUndoEntry({ msgIndex, cell, thread }) {
+  return { kind: 'append', msgIndex, cell, ...(thread ? { thread } : {}) };
 }
 
 /** Typing coalescing: one undo step per edit session, never per keystroke.

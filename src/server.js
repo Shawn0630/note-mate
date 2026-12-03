@@ -40,6 +40,9 @@ import {
 import {
   generateAiCode, AI_CODE_LANGUAGES, MAX_AI_CODE_PROMPT_CHARS, MAX_AI_CODE_CELLS_CHARS,
 } from './aiCode.js';
+import {
+  generateAiMd, MAX_AI_MD_PROMPT_CHARS, MAX_AI_MD_CELLS_CHARS,
+} from './aiMarkdown.js';
 import { cellsToMarkdown, notebookToMarkdown } from './cellExport.js';
 import {
   isChapterFile, chapterFileNumber, splitSections, sectionHasContent,
@@ -2614,6 +2617,99 @@ app.post('/api/projects/:slug/ai-code', async (req, res, next) => {
       throw err;
     }
     res.json({ ...result, chapter: ctx.range, source: ctx.sourceId, page: ctx.page, contextChars: ctx.text.length });
+  } catch (err) {
+    if (err.code === 'ENOENT') return res.status(404).json({ error: 'project not found' });
+    next(err);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// On-demand Markdown AI — the third tab of the AI panel. Same proposal-only
+// rule as ai-note / ai-code, but the model returns markdown text for a
+// notebook markdown cell (no fenced code block to parse); Apply replaces
+// the pinned markdown cell in place, or appends a new markdown cell when
+// nothing is pinned (client-side, through the notebook PUT path). The
+// request carries the active reading source + page (same context rules as
+// ai-note) plus the whole notebook's cell sources AND truncated cell
+// outputs (`cells`, capped server-side at MAX_AI_MD_CELLS_CHARS) and the
+// pinned cell index (`targetCell`) so the note describes what is actually
+// in the notebook. notes.md is never touched — this writes the notebook
+// only.
+// ---------------------------------------------------------------------------
+
+app.post('/api/projects/:slug/ai-markdown', async (req, res, next) => {
+  try {
+    const { chapter, prompt, notebook, source, page, cells, targetCell, history, model } = req.body ?? {};
+    if (typeof prompt !== 'string' || !prompt.trim()) {
+      return res.status(400).json({ error: 'prompt (string) is required' });
+    }
+    if (model !== undefined && model !== null
+      && (typeof model !== 'string' || !(await isAllowedModel(model)))) {
+      return res.status(400).json({ error: 'model is not available for this API key' });
+    }
+    if (prompt.length > MAX_AI_MD_PROMPT_CHARS) {
+      return res.status(400).json({ error: `prompt exceeds the ${MAX_AI_MD_PROMPT_CHARS}-character limit` });
+    }
+    if (typeof notebook !== 'string' || !notebook.trim() || !/\.ipynb$/i.test(notebook.trim())) {
+      return res.status(400).json({ error: 'notebook (an .ipynb path) is required' });
+    }
+    if (notebook.includes('..')) {
+      return res.status(400).json({ error: 'notebook must stay inside the project' });
+    }
+    if (page !== undefined && page !== null && (!Number.isInteger(page) || page < 1)) {
+      return res.status(400).json({ error: 'page must be a positive integer' });
+    }
+    if (targetCell !== undefined && targetCell !== null
+      && (!Number.isInteger(targetCell) || targetCell < 0)) {
+      return res.status(400).json({ error: 'targetCell must be a non-negative integer' });
+    }
+    let cleanHistory;
+    try {
+      cleanHistory = parseAiHistory(history);
+    } catch (err) {
+      return res.status(400).json({ error: err.message });
+    }
+    let notebookCells = '';
+    if (cells !== undefined) {
+      if (!Array.isArray(cells) || cells.some((c) => typeof c !== 'string')) {
+        return res.status(400).json({ error: 'cells must be an array of strings' });
+      }
+      notebookCells = cells.join('\n\n').slice(0, MAX_AI_MD_CELLS_CHARS);
+    }
+
+    const project = await readProject(req.params.slug);
+    const ctx = await buildReadingContext(req.params.slug, project, { source, chapter, page });
+    if (ctx.error) return res.status(ctx.error.status).json({ error: ctx.error.message });
+
+    let markdown;
+    try {
+      markdown = await generateAiMd({
+        bookTitle: project.title,
+        chapter: ctx.range,
+        sourceLabel: ctx.sourceLabel,
+        page: ctx.page,
+        readingText: ctx.text,
+        notebookCells,
+        prompt: prompt.trim(),
+        hasTargetCell: Number.isInteger(targetCell),
+        history: cleanHistory,
+        model: typeof model === 'string' && model.trim() ? model.trim() : undefined,
+        log: {
+          feature: 'ai-markdown',
+          instruction: prompt.trim(),
+        },
+      });
+    } catch (err) {
+      if (err.code === LLM_NOT_CONFIGURED) {
+        return res.status(503).json({ error: 'LLM not configured', hint: err.hint });
+      }
+      if (err.code === 'LLM_BAD_RESPONSE') {
+        return res.status(err.status || 502).json({ error: err.message });
+      }
+      if (err.status === 400) return res.status(400).json({ error: err.message });
+      throw err;
+    }
+    res.json({ markdown, chapter: ctx.range, source: ctx.sourceId, page: ctx.page, contextChars: ctx.text.length });
   } catch (err) {
     if (err.code === 'ENOENT') return res.status(404).json({ error: 'project not found' });
     next(err);

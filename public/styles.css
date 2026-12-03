@@ -1400,7 +1400,12 @@ input[type="text"].note-tab-input {
   color: #f3ead7;
 }
 .ai-code-proposal code { background: transparent; color: inherit; font-size: 13px; }
-.ai-code-explanation { font-size: 13px; color: var(--ink-soft); margin: 0; }
+.ai-code-explanation { font-size: 13px; color: var(--ink-soft); margin: 0; white-space: pre-line; }
+/* Markdown AI draft preview in the thread: the proposed note rendered as
+   the notebook will show it, in a bordered box like the code proposal. */
+.ai-md-proposal { background: var(--paper-dim); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; margin: 0 0 8px; }
+.ai-md-proposal > :first-child { margin-top: 0; }
+.ai-md-proposal > :last-child { margin-bottom: 0; }
 .ai-clear { align-self: flex-start; margin-top: 10px; font-size: 12.5px; padding: 4px 10px; }
 /* In the column the thread takes the free space and scrolls; the input
    row stays pinned at the bottom. */

@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 export const AI_CALLS_FILE = 'ai-calls.jsonl';
-export const AI_CALL_FEATURES = ['ai-note', 'ai-code', 'ai-import'];
+export const AI_CALL_FEATURES = ['ai-note', 'ai-code', 'ai-markdown', 'ai-import'];
 export const AI_CALL_STATUSES = ['ok', 'error', 'not_configured'];
 
 export function adminDir(dataDir) {

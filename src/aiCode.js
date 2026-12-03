@@ -16,6 +16,15 @@ import { MAX_AI_NOTE_CONTEXT_CHARS, MAX_AI_NOTE_HISTORY_CHARS, MAX_AI_NOTE_HISTO
 export const MAX_AI_CODE_PROMPT_CHARS = 2000;
 export const MAX_AI_CODE_CELLS_CHARS = 32768;
 export const MAX_AI_CODE_RESPONSE_CHARS = 20000;
+/* A teaching answer needs more than one line: the explanation after the
+   code block may run to 5 lines (a "how does this work / show me
+   examples" question gets a real answer, not a one-liner), and the model
+   may add up to 3 short extra example blocks after it — those are for
+   reading only, never applied. */
+export const MAX_AI_CODE_EXPLANATION_LINES = 5;
+export const MAX_AI_CODE_EXPLANATION_CHARS = 1500;
+export const MAX_AI_CODE_EXAMPLES = 3;
+export const MAX_AI_CODE_EXAMPLE_CHARS = 2000;
 
 export const AI_CODE_LANGUAGES = ['python', 'java', 'javascript'];
 
@@ -77,7 +86,7 @@ export function buildAiCodePrompt({ bookTitle, chapter, sourceLabel, page, readi
   if (page != null) parts.push(`The user is on page ${page}.`);
   parts.push('', 'HARD RULES:',
     '1. Base the code on the reading material and the notebook below. NEVER invent APIs, data, or facts that are not in them.',
-    `2. Reply with ONE \`\`\`${spec.fence} fenced code block, then ONE line explaining what the code does. Nothing else — no preamble, no extra fences.`,
+    `2. Reply with ONE \`\`\`${spec.fence} fenced code block — this is the code that will be applied — then a short explanation of up to ${MAX_AI_CODE_EXPLANATION_LINES} lines. If the user asked how something works or for examples, add 2–3 short extra examples AFTER the explanation, each in its own \`\`\`${spec.fence} fenced block — those are for reading only and will not be applied.`,
     `3. ${spec.runRule}`,
     '');
   if (hasTargetCell) {
@@ -119,9 +128,11 @@ const AI_CODE_FENCE_LABELS = {
 
 /**
  * Parse a Code AI model reply: the first fenced code block in the
- * requested language (or unlabeled) is the code; the first non-empty
- * line after it is the one-line explanation. Returns
- * {code, language, explanation}.
+ * requested language (or unlabeled) is the code — the one Apply uses.
+ * After it, up to 5 lines of prose are the explanation (fenced regions
+ * skipped), and up to 3 further fenced blocks in the same language are
+ * extra examples, for reading only. Returns
+ * {code, language, explanation, examples}.
  * @throws {LlmError} LLM_BAD_RESPONSE when there is no usable code block.
  */
 export function parseAiCodeResponse(raw, language = 'python') {
@@ -136,12 +147,40 @@ export function parseAiCodeResponse(raw, language = 'python') {
   if (text.length > MAX_AI_CODE_RESPONSE_CHARS) {
     fail(`model output exceeds the ${MAX_AI_CODE_RESPONSE_CHARS}-character limit`);
   }
-  const m = text.match(new RegExp('```' + AI_CODE_FENCE_LABELS[lang] + '[ \\t]*\\n([\\s\\S]*?)```'));
+  const fenceRe = new RegExp('```' + AI_CODE_FENCE_LABELS[lang] + '[ \\t]*\\n([\\s\\S]*?)```');
+  const m = text.match(fenceRe);
   if (!m || !m[1].trim()) fail('the model did not return a code block');
   const code = m[1].replace(/\s+$/, '');
-  const after = text.slice(m.index + m[0].length).trim();
-  const explanation = (after.split('\n').find((l) => l.trim()) || '').trim().slice(0, 500);
-  return { code, language: lang, explanation };
+  // Walk what follows the applied block line by line: prose lines are
+  // the explanation; later fenced blocks in the same language (or
+  // unlabeled) are extra examples. A fence in another language is
+  // skipped entirely — it is not the code, and not an example either.
+  const labelRe = new RegExp(`^${AI_CODE_FENCE_LABELS[lang]}$`);
+  const lines = text.slice(m.index + m[0].length).split('\n');
+  const explanationLines = [];
+  const examples = [];
+  let i = 0;
+  while (i < lines.length) {
+    const fenceOpen = lines[i].match(/^```(.*)$/);
+    if (fenceOpen) {
+      const label = fenceOpen[1].trim();
+      const body = [];
+      i += 1;
+      while (i < lines.length && !/^```\s*$/.test(lines[i])) { body.push(lines[i]); i += 1; }
+      i += 1; // skip the closing fence (or run off the end)
+      if (labelRe.test(label) && examples.length < MAX_AI_CODE_EXAMPLES) {
+        const ex = body.join('\n').replace(/\s+$/, '');
+        if (ex) examples.push(ex.slice(0, MAX_AI_CODE_EXAMPLE_CHARS));
+      }
+      continue;
+    }
+    if (lines[i].trim() && explanationLines.length < MAX_AI_CODE_EXPLANATION_LINES) {
+      explanationLines.push(lines[i].trim());
+    }
+    i += 1;
+  }
+  const explanation = explanationLines.join('\n').slice(0, MAX_AI_CODE_EXPLANATION_CHARS);
+  return { code, language: lang, explanation, examples };
 }
 
 /**

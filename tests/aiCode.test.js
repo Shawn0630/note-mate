@@ -11,15 +11,38 @@ test('parseAiCodeResponse: fenced python block + one-line explanation', () => {
     code: 'import numpy as np\nx = np.arange(3)',
     language: 'python',
     explanation: 'Builds an array of 0, 1, 2.',
+    examples: [],
   });
 });
 
-test('parseAiCodeResponse: unlabeled fence, explanation from the first line after', () => {
-  const raw = '```\nplt.plot([1, 2])\n```\n\nPlots the points.\nExtra line stays out.';
+test('parseAiCodeResponse: unlabeled fence, explanation takes up to 5 lines after', () => {
+  const raw = '```\nplt.plot([1, 2])\n```\n\nPlots the points.\nExtra line stays in.';
   const out = parseAiCodeResponse(raw);
   assert.equal(out.code, 'plt.plot([1, 2])');
   assert.equal(out.language, 'python');
-  assert.equal(out.explanation, 'Plots the points.');
+  assert.equal(out.explanation, 'Plots the points.\nExtra line stays in.');
+  assert.deepEqual(out.examples, []);
+});
+
+test('parseAiCodeResponse: later fenced blocks are read-only examples', () => {
+  const raw = '```python\nplt.imshow(x)\n```\nShows the array as an image.\nUse cmap for colour.\n```python\nplt.imshow(x, cmap="viridis")\n```\n```python\nplt.imshow(x[0:5, :])\n```\n```python\nplt.imshow(x, interpolation="nearest")\n```\n```python\nplt.imshow(x, vmin=0)\n```';
+  const out = parseAiCodeResponse(raw);
+  assert.equal(out.code, 'plt.imshow(x)');
+  assert.equal(out.explanation, 'Shows the array as an image.\nUse cmap for colour.');
+  // Only the first 3 extra blocks are examples; the 4th is dropped.
+  assert.deepEqual(out.examples, [
+    'plt.imshow(x, cmap="viridis")',
+    'plt.imshow(x[0:5, :])',
+    'plt.imshow(x, interpolation="nearest")',
+  ]);
+});
+
+test('parseAiCodeResponse: a fence in another language is neither code nor an example', () => {
+  const raw = '```python\nx = 1\n```\nSets x.\n```java\nSystem.out.println("hi");\n```\n```python\nx = 2\n```';
+  const out = parseAiCodeResponse(raw);
+  assert.equal(out.code, 'x = 1');
+  assert.equal(out.explanation, 'Sets x.');
+  assert.deepEqual(out.examples, ['x = 2']);
 });
 
 test('parseAiCodeResponse: no code block / empty / over-long are LLM_BAD_RESPONSE', () => {
@@ -29,12 +52,15 @@ test('parseAiCodeResponse: no code block / empty / over-long are LLM_BAD_RESPONS
   assert.throws(() => parseAiCodeResponse('x'.repeat(20001)), /exceeds/);
 });
 
-test('parseAiCodeResponse: explanation is optional and capped', () => {
+test('parseAiCodeResponse: explanation is optional, caps at 5 lines and 1500 chars', () => {
   const out = parseAiCodeResponse('```python\nx = 1\n```');
   assert.equal(out.code, 'x = 1');
   assert.equal(out.explanation, '');
-  const long = parseAiCodeResponse(`\`\`\`python\nx = 1\n\`\`\`\n${'e'.repeat(600)}`);
-  assert.equal(long.explanation.length, 500);
+  assert.deepEqual(out.examples, []);
+  const lines = parseAiCodeResponse('```python\nx = 1\n```\n' + ['one', 'two', 'three', 'four', 'five', 'six', 'seven'].join('\n'));
+  assert.equal(lines.explanation, 'one\ntwo\nthree\nfour\nfive');
+  const long = parseAiCodeResponse(`\`\`\`python\nx = 1\n\`\`\`\n${'e'.repeat(1600)}`);
+  assert.equal(long.explanation.length, 1500);
 });
 
 test('buildAiCodePrompt: chapter + page + reading text + notebook cells + rules', () => {
@@ -79,7 +105,7 @@ test('generateAiCode: stub returns code + explanation; no config -> 503', async 
       bookTitle: 'B', chapter: null, sourceLabel: 'B', page: 1,
       readingText: '', notebookCells: '', prompt: 'Set x to 1.',
     });
-    assert.deepEqual(out, { code: 'x = 1', language: 'python', explanation: 'Sets x to 1.' });
+    assert.deepEqual(out, { code: 'x = 1', language: 'python', explanation: 'Sets x to 1.', examples: [] });
   } finally {
     if (savedStub === undefined) delete process.env.LLM_STUB_RESPONSE; else process.env.LLM_STUB_RESPONSE = savedStub;
     if (savedEnv === undefined) delete process.env.LLM_ENV_FILE; else process.env.LLM_ENV_FILE = savedEnv;
@@ -129,6 +155,16 @@ test('buildAiCodePrompt: TARGET rule appears only with a pinned cell', () => {  
     notebookCells: '--- cell 4 (code) ---\ndef linear_function_1D(x,beta,omega):',
   });
   assert.doesNotMatch(unpinned, /TARGET/);
+});
+
+test('buildAiCodePrompt: teaching answers get a longer explanation + extra examples', () => {
+  const prompt = buildAiCodePrompt({
+    bookTitle: 'B', chapter: null, sourceLabel: 'B', page: 1,
+    readingText: '', notebookCells: '', prompt: 'How do I use imshow? Show me some examples.',
+  });
+  assert.match(prompt, /short explanation of up to 5 lines/);
+  assert.match(prompt, /2–3 short extra examples AFTER the explanation/);
+  assert.match(prompt, /for reading only and will not be applied/);
 });
 
 test('normalizeAiCodeLanguage: the three supported languages pass through, anything else is python', () => {

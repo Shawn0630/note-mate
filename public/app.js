@@ -396,9 +396,10 @@ const state = {
   // On-demand AI notes + cell export: one AI thread per notebook, kept in
   // memory for the session (resets on reload — same v1 limit as Finance
   // Mate's Refine panel). Export selection is per notebook too.
-  aiTab: 'note',        // 'note' (Note AI) | 'code' (Code AI)
+  aiTab: 'note',        // 'note' (Note AI) | 'code' (Code AI) | 'markdown' (Markdown AI)
   aiThreads: {},        // notebookKey -> {messages: [{role, content, markdown, applied}]}
-  aiCodeThreads: {},    // notebookKey -> {messages: [{role, content, code, explanation, applied}]}
+  aiCodeThreads: {},    // notebookKey -> {messages: [{role, content, code, explanation, examples, applied}]}
+  aiMdThreads: {},      // notebookKey -> {messages: [{role, content, markdown, applied}]}
   nbUndoStacks: {},     // notebookKey -> undo stack (LIFO, cap 20, session-only)
   exportSelection: new Set(), // notebook cell indexes selected for export
   exportSelectionFor: null,   // notebook key the selection belongs to
@@ -488,6 +489,7 @@ function resetReaderState() {
   state.aiTab = 'note';
   state.aiThreads = {};
   state.aiCodeThreads = {};
+  state.aiMdThreads = {};
   state.aiModels = [];
   state.aiModel = '';
   try { state.aiModel = window.localStorage.getItem(AI_MODEL_KEY) || ''; } catch { /* ignore */ }
@@ -532,7 +534,7 @@ let adminCallsLimit = 20;
 let adminTab = 'calls'; // 'calls' | 'data' — in-memory only, default AI calls.
 
 function adminCallFeatureLabel(feature) {
-  return { 'ai-note': 'Note AI', 'ai-code': 'Code AI', 'ai-import': 'AI import', 'ai-material': 'Fill with AI' }[feature] || feature;
+  return { 'ai-note': 'Note AI', 'ai-code': 'Code AI', 'ai-markdown': 'Markdown AI', 'ai-import': 'AI import', 'ai-material': 'Fill with AI' }[feature] || feature;
 }
 
 function adminCallDetailHtml(c) {
@@ -7988,6 +7990,7 @@ function renderIpynbBody(body) {
       cellEl.innerHTML = `
       <div class="nb-cell-card">
         <div class="nb-cell-head"><span>Markdown</span><span class="spacer"></span>
+          <button type="button" class="rail-btn rail-btn-ai" data-cell-ai-md="${idx}" title="Ask Markdown AI about this cell">✨ AI</button>
           <button type="button" data-md-edit="${idx}">Edit</button></div>
         <div class="md-preview" data-md-view="${idx}"></div>
         <div data-md-editor="${idx}" hidden>
@@ -7997,6 +8000,9 @@ function renderIpynbBody(body) {
       </div>`;
       const viewEl = $(`[data-md-view="${idx}"]`, cellEl);
       renderMdPreview(viewEl, nbCellSource(cell));
+      // Head row: ✨ AI pins this cell as the Markdown AI target; Edit
+      // opens the editor for the cell's own text.
+      $(`[data-cell-ai-md="${idx}"]`, cellEl).addEventListener('click', () => pinAiMdTarget(idx));
       const editBtn = $(`[data-md-edit="${idx}"]`, cellEl);
       const editorWrap = $(`[data-md-editor="${idx}"]`, cellEl);
       const ta = $('textarea', editorWrap);
@@ -8355,6 +8361,11 @@ function updateAiContext() {
       ? `Notebook: ${notebookDisplayName()}${langName ? ` (${langName})` : ''}. ` : '';
     codeEl.textContent = `${nb}${aiContextText()}`;
   }
+  const mdEl = $('#ai-md-context', view);
+  if (mdEl) {
+    const nb = state.activeNotebook ? `Notebook: ${notebookDisplayName()}. ` : '';
+    mdEl.textContent = `${nb}${aiContextText()}`;
+  }
   // "Include my notes" only applies when a book chapter is in context
   // (a deck's slides have no note section to include).
   const wrap = $('#ai-include-wrap', view);
@@ -8598,6 +8609,7 @@ function renderAiColumn() {
         <div class="ai-tabs" role="tablist" aria-label="AI">
           <button type="button" class="ai-tab" data-ai-tab="note" role="tab">✨ Note AI</button>
           <button type="button" class="ai-tab" data-ai-tab="code" role="tab">&lt;/&gt; Code AI</button>
+          <button type="button" class="ai-tab" data-ai-tab="markdown" role="tab">✎ Markdown AI</button>
         </div>
         <button type="button" id="ai-close" title="Close the AI panel (back to Notetaking)">✕</button>
       </div>
@@ -8683,6 +8695,20 @@ function renderAiPanel() {
         if (e.key === 'Enter') { e.preventDefault(); askAiCode(); }
       });
       renderAiCodeThread();
+    } else if (state.aiTab === 'markdown') {
+      panel.innerHTML = `
+        <p class="ai-context" id="ai-md-context"></p>
+        <div class="ai-thread" id="ai-md-thread"></div>
+        <div class="ai-input-row">
+          <input type="text" id="ai-md-prompt" placeholder="What should the note say? e.g. explain what xenc is in 3 bullets" autocomplete="off">
+          <button type="button" class="primary" id="ai-md-send">Send</button>
+        </div>
+        <div class="ai-status" id="ai-md-status"></div>`;
+      $('#ai-md-send', panel).addEventListener('click', askAiMd);
+      $('#ai-md-prompt', panel).addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); askAiMd(); }
+      });
+      renderAiMdThread();
     } else {
       panel.innerHTML = `
         <p class="ai-context" id="ai-context"></p>
@@ -8787,16 +8813,21 @@ function clearAiCodeTarget() {
 }
 
 /* Outline the pinned target cell in the notebook body (the card, not the
-   rail button — the outline is what the eye finds when scrolling). */
+   rail button — the outline is what the eye finds when scrolling). Code
+   AI and Markdown AI have separate targets (a cell is one kind or the
+   other), so either one highlights its cell. */
 function markAiTargetCell() {
-  const target = aiCodeThread().target;
+  const codeTarget = aiCodeThread().target;
+  const mdTarget = aiMdThread().target;
   $$('#nb-cells .nb-cell').forEach((el) => {
+    const i = Number(el.dataset.nbIndex);
     el.classList.toggle('nb-cell-ai-target',
-      !!target && Number(el.dataset.nbIndex) === target.index);
+      (!!codeTarget && codeTarget.index === i) || (!!mdTarget && mdTarget.index === i));
   });
   $$('#nb-cells .rail-btn-ai').forEach((btn) => {
+    const i = Number(btn.dataset.cellAi ?? btn.dataset.cellAiMd);
     btn.classList.toggle('active',
-      !!target && Number(btn.dataset.cellAi) === target.index);
+      (!!codeTarget && codeTarget.index === i) || (!!mdTarget && mdTarget.index === i));
   });
 }
 
@@ -8844,6 +8875,22 @@ function renderAiCodeThread() {
         exp.className = 'ai-code-explanation';
         exp.textContent = msg.explanation;
         body.appendChild(exp);
+      }
+      // Extra examples (a "show me examples" question): read-only blocks
+      // after the explanation — only the first block is the applied code.
+      if ((msg.examples || []).length) {
+        const label = document.createElement('p');
+        label.className = 'ai-code-explanation';
+        label.textContent = 'More examples:';
+        body.appendChild(label);
+        msg.examples.forEach((ex) => {
+          const exPre = document.createElement('pre');
+          exPre.className = 'ai-code-proposal';
+          const exCode = document.createElement('code');
+          exCode.textContent = ex;
+          exPre.appendChild(exCode);
+          body.appendChild(exPre);
+        });
       }
       const actions = document.createElement('div');
       actions.className = 'ai-msg-actions';
@@ -8926,6 +8973,7 @@ async function askAiCode() {
     });
     thread.messages.push({
       role: 'assistant', content: '', code: res.code || '', explanation: res.explanation || '',
+      examples: Array.isArray(res.examples) ? res.examples : [],
       applied: false, target: thread.target ? { ...thread.target } : null,
     });
     statusEl.textContent = res.chapter?.title ? `Drafted from “${res.chapter.title}”.` : 'Drafted.';
@@ -9014,6 +9062,240 @@ async function applyAiCode(i) {
   }
 }
 
+/* ---- Markdown AI (third tab): drafts markdown text for a notebook
+   markdown cell. Same proposal-only rule as Code AI — nothing is written
+   until Apply, and it writes the notebook only, never notes.md. ---- */
+
+function aiMdThread() {
+  const key = notebookKey();
+  if (!state.aiMdThreads[key]) state.aiMdThreads[key] = { messages: [], target: null };
+  const thread = state.aiMdThreads[key];
+  if (!('target' in thread)) thread.target = null;
+  return thread;
+}
+
+/* Pin a markdown cell as the Markdown AI context + Apply target: the ✨ AI
+   button beside the cell. The panel opens on the Markdown AI tab with the
+   cell shown as the target; Apply replaces this cell in place. Clearing
+   the target returns to the unpinned flow (Apply appends a new markdown
+   cell at the end). */
+function pinAiMdTarget(idx) {
+  const cell = state.activeNotebook?.cells?.[idx];
+  if (!cell || cell.cell_type !== 'markdown') return;
+  aiMdThread().target = {
+    index: idx,
+    label: targetCellLabel(cell),
+    fingerprint: targetCellFingerprint(cell),
+  };
+  state.aiTab = 'markdown';
+  if (!state.panels.ai) toggleAiPanel();
+  renderAiColumn();
+  markAiTargetCell();
+  const input = $('#ai-md-prompt', view);
+  if (input) input.focus();
+}
+
+function clearAiMdTarget() {
+  aiMdThread().target = null;
+  renderAiMdThread();
+  markAiTargetCell();
+}
+
+function renderAiMdThread() {
+  const thread = $('#ai-md-thread', view);
+  if (!thread) return;
+  const { messages, target } = aiMdThread();
+  thread.innerHTML = '';
+  // Pinned target chip — shown even before the first question, so the
+  // panel always says which cell Apply will replace. Label-only.
+  if (target) {
+    const chip = document.createElement('div');
+    chip.className = 'ai-target-chip';
+    const label = document.createElement('span');
+    label.textContent = `Target: ${target.label}`;
+    const clear = document.createElement('button');
+    clear.type = 'button';
+    clear.textContent = '✕';
+    clear.title = 'Clear target';
+    clear.addEventListener('click', () => clearAiMdTarget());
+    chip.append(label, clear);
+    thread.appendChild(chip);
+  }
+  if (!messages.length) {
+    return;
+  }
+  messages.forEach((msg, i) => {
+    const el = document.createElement('div');
+    el.className = `ai-msg ai-msg-${msg.role}`;
+    if (msg.role === 'user') {
+      el.textContent = msg.content;
+    } else {
+      const body = document.createElement('div');
+      body.className = 'ai-msg-body';
+      const preview = document.createElement('div');
+      preview.className = 'ai-md-proposal';
+      renderMdPreview(preview, msg.markdown || '');
+      body.appendChild(preview);
+      const actions = document.createElement('div');
+      actions.className = 'ai-msg-actions';
+      const applyBtn = document.createElement('button');
+      applyBtn.type = 'button';
+      applyBtn.className = 'primary';
+      applyBtn.textContent = msg.applied ? 'Applied ✓' : 'Apply';
+      applyBtn.disabled = !!msg.applied;
+      applyBtn.addEventListener('click', () => applyAiMd(i));
+      const copyBtn = document.createElement('button');
+      copyBtn.type = 'button';
+      copyBtn.textContent = 'Copy';
+      copyBtn.addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(msg.markdown || '');
+          copyBtn.textContent = 'Copied ✓';
+          setTimeout(() => { copyBtn.textContent = 'Copy'; }, 1500);
+        } catch { copyBtn.textContent = 'Copy failed'; }
+      });
+      actions.append(applyBtn, copyBtn);
+      el.append(body, actions);
+    }
+    thread.appendChild(el);
+  });
+  thread.scrollTop = thread.scrollHeight;
+}
+
+async function askAiMd() {
+  const panel = $('#ai-panel', view);
+  if (!panel || !state.panels.ai || state.aiTab !== 'markdown') return;
+  const input = $('#ai-md-prompt', panel);
+  const statusEl = $('#ai-md-status', panel);
+  const sendBtn = $('#ai-md-send', panel);
+  const prompt = (input.value || '').trim();
+  statusEl.classList.remove('error');
+  if (!prompt) { statusEl.textContent = 'Type what the note should say.'; return; }
+  if (prompt.length > 2000) { statusEl.textContent = 'Keep the request under 2000 characters.'; return; }
+  if (!state.activeNotebook) {
+    statusEl.textContent = 'Open a notebook first — Markdown AI drafts notes for the current notebook.';
+    statusEl.classList.add('error');
+    return;
+  }
+  const thread = aiMdThread();
+  const history = thread.messages.slice(-6).map((m) => ({
+    role: m.role,
+    content: m.role === 'assistant' ? (m.markdown || '') : m.content,
+  }));
+  // The WHOLE notebook as context (code + markdown cells, in order, with
+  // truncated cell outputs), with the pinned cell marked TARGET — capped
+  // at 32k chars (the server caps too), so the note describes what is
+  // actually in the notebook.
+  const { parts: cells } = formatNotebookCellsForCodeAi(
+    state.activeNotebook.cells || [],
+    thread.target ? thread.target.index : null,
+    AI_CODE_CONTEXT_CHARS,
+  );
+  const reading = currentReadingPage();
+  thread.messages.push({ role: 'user', content: prompt });
+  input.value = '';
+  sendBtn.disabled = true;
+  statusEl.textContent = 'Asking the AI…';
+  renderAiMdThread();
+  try {
+    const res = await apiJson(`/api/projects/${encodeURIComponent(state.project.slug)}/ai-markdown`, 'POST', {
+      chapter: activeChapterTitle(),
+      prompt,
+      notebook: notebookPath(),
+      source: reading && reading.sourceId !== PAGE_ANCHOR_SOURCE_BOOK ? reading.sourceId : null,
+      page: reading ? reading.page : null,
+      cells,
+      targetCell: thread.target ? thread.target.index : null,
+      history,
+      model: state.aiModel || undefined,
+    });
+    thread.messages.push({
+      role: 'assistant', content: '', markdown: res.markdown || '',
+      applied: false, target: thread.target ? { ...thread.target } : null,
+    });
+    statusEl.textContent = res.chapter?.title ? `Drafted from “${res.chapter.title}”.` : 'Drafted.';
+  } catch (err) {
+    statusEl.textContent = /LLM not configured/i.test(err.message || '')
+      ? 'AI is not configured — set LLM_API_KEY and LLM_MODEL in server/.env, then restart the server.'
+      : err.message;
+    statusEl.classList.add('error');
+  } finally {
+    sendBtn.disabled = false;
+    renderAiMdThread();
+  }
+}
+
+async function applyAiMd(i) {
+  const thread = aiMdThread();
+  const msg = thread.messages[i];
+  if (!msg || msg.role !== 'assistant' || msg.applied) return;
+  if (!state.activeNotebook) {
+    const statusEl = $('#ai-md-status', view);
+    if (statusEl) {
+      statusEl.textContent = 'The notebook changed — open a notebook first.';
+      statusEl.classList.add('error');
+    }
+    return;
+  }
+  // Pinned target: replace that markdown cell in place — but only when
+  // the cell still holds what was pinned (same first line). Other cells
+  // are untouched. notes.md is untouched — this writes the notebook only.
+  commitAllNbEdits(); // open typing sessions commit before the Apply entry
+  const target = msg.target;
+  const targetCell = target && Number.isInteger(target.index)
+    ? state.activeNotebook.cells[target.index] : null;
+  const statusEl = $('#ai-md-status', view);
+  if (targetCell && targetCell.cell_type === 'markdown'
+    && targetCellFingerprint(targetCell) === target.fingerprint) {
+    // Snapshot the cell (and the pin) first — Apply is reversible via
+    // the notebook toolbar's Undo button.
+    pushUndoEntry(nbUndoStack(), replaceUndoEntry({
+      msgIndex: i, cell: targetCell,
+      prevSource: nbCellSource(targetCell),
+      prevOutputs: targetCell.outputs,
+      prevExecutionCount: targetCell.execution_count,
+      prevTarget: target ? { ...target } : null,
+      thread: 'md',
+    }));
+    setNbCellSource(targetCell, msg.markdown);
+    await saveNotebook();
+    msg.applied = true;
+    // Keep the pin on the same cell so the user can iterate on it: its
+    // fingerprint/label now describe the new source.
+    thread.target = {
+      index: target.index,
+      label: targetCellLabel(targetCell),
+      fingerprint: targetCellFingerprint(targetCell),
+    };
+    renderAiMdThread();
+    renderNotebookBody();
+    const el = $(`#nb-cells .nb-cell[data-nb-index="${target.index}"]`, view);
+    if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    if (statusEl) statusEl.textContent = 'Replaced the target markdown cell in place.';
+    return;
+  }
+  // No pin, or the pinned cell moved/changed since the question: append a
+  // new markdown cell at the end of the notebook (never edits an existing cell).
+  const newCell = {
+    cell_type: 'markdown', metadata: {}, source: msg.markdown,
+  };
+  state.activeNotebook.cells.push(newCell);
+  pushUndoEntry(nbUndoStack(), appendUndoEntry({ msgIndex: i, cell: newCell, thread: 'md' }));
+  await saveNotebook();
+  msg.applied = true;
+  renderAiMdThread();
+  renderNotebookBody();
+  const body = $('#notebook-body', view);
+  const cellEls = body ? $$('.nb-cell', body) : [];
+  const last = cellEls[cellEls.length - 1];
+  if (last) last.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  if (statusEl) {
+    statusEl.textContent = target
+      ? 'Target cell changed — added as a new markdown cell at the end of the notebook.'
+      : 'Added as a new markdown cell at the end of the notebook.';
+  }
+}
+
 /* This notebook's undo stack (LIFO, cap 20, in-memory): one stack per
    open .ipynb notebook, keyed like the ai-code threads. Runs never push
    entries — only edits, adds, deletes and Code AI Applies do. */
@@ -9091,11 +9373,16 @@ async function undoNotebook() {
   } else if (entry.kind === 'replace') {
     if (cells.includes(entry.cell)) {
       setNbCellSource(entry.cell, entry.prevSource);
-      entry.cell.outputs = entry.prevOutputs;
-      entry.cell.execution_count = entry.prevExecutionCount;
+      // Outputs / execution_count belong to code cells only — a markdown
+      // cell must not gain those keys in the saved .ipynb.
+      if (entry.cell.cell_type === 'code') {
+        entry.cell.outputs = entry.prevOutputs;
+        entry.cell.execution_count = entry.prevExecutionCount;
+      }
       // The pin describes the new source after Apply; put it back to the
       // restored one — unless the user re-pinned or cleared it since.
-      const thread = aiCodeThread();
+      // The pin lives on the thread that made the Apply (code or markdown).
+      const thread = entry.thread === 'md' ? aiMdThread() : aiCodeThread();
       const curIdx = cells.indexOf(entry.cell);
       if (entry.prevTarget && thread.target && thread.target.index === curIdx) {
         thread.target = { ...entry.prevTarget, index: curIdx };
@@ -9104,9 +9391,10 @@ async function undoNotebook() {
   }
   // An undone Apply returns its proposal card to its pre-Apply state.
   if (entry.msgIndex !== undefined && entry.msgIndex !== null) {
-    const msg = aiCodeThread().messages[entry.msgIndex];
+    const thread = entry.thread === 'md' ? aiMdThread() : aiCodeThread();
+    const msg = thread.messages[entry.msgIndex];
     if (msg) msg.applied = false;
-    renderAiCodeThread();
+    if (entry.thread === 'md') renderAiMdThread(); else renderAiCodeThread();
   }
   await saveNotebook();
   renderNotebookBody();

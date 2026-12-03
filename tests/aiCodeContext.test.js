@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   AI_CODE_CONTEXT_CHARS,
   cellSourceText,
+  cellOutputsText,
   targetCellLabel,
   targetCellFingerprint,
   formatNotebookCellsForCodeAi,
@@ -70,4 +71,58 @@ test('targetCellFingerprint matches the label first line', () => {
 
 test('context budget fits a whole UDL lab', () => {
   assert.ok(AI_CODE_CONTEXT_CHARS >= 32768);
+});
+
+test('cellOutputsText renders stream / execute_result / error outputs as text', () => {
+  assert.equal(cellOutputsText({
+    cell_type: 'code',
+    outputs: [{ output_type: 'stream', name: 'stdout', text: 'torch.Size([5, 27])\n' }],
+  }), 'torch.Size([5, 27])');
+  assert.equal(cellOutputsText({
+    cell_type: 'code',
+    outputs: [{ output_type: 'execute_result', data: { 'text/plain': 'array([1, 2])' } }],
+  }), 'array([1, 2])');
+  assert.equal(cellOutputsText({
+    cell_type: 'code',
+    outputs: [{ output_type: 'error', ename: 'NameError', evalue: "name 'y' is not defined", traceback: ['line 1', 'line 2', 'line 3'] }],
+  }), "NameError: name 'y' is not defined\nline 2\nline 3");
+});
+
+test('cellOutputsText skips image-only outputs and empty cells', () => {
+  assert.equal(cellOutputsText({
+    cell_type: 'code',
+    outputs: [{ output_type: 'display_data', data: { 'image/png': 'iVBOR...' } }],
+  }), '');
+  assert.equal(cellOutputsText({ cell_type: 'code', outputs: [] }), '');
+  assert.equal(cellOutputsText({ cell_type: 'code' }), '');
+  assert.equal(cellOutputsText({
+    cell_type: 'code',
+    outputs: [{ output_type: 'display_data', data: { 'text/plain': 'a plot', 'image/png': 'iVBOR...' } }],
+  }), 'a plot');
+});
+
+test('cellOutputsText truncates long outputs per cell', () => {
+  const out = cellOutputsText({
+    cell_type: 'code',
+    outputs: [{ output_type: 'stream', name: 'stdout', text: 'x'.repeat(900) }],
+  }, 800);
+  assert.equal(out.length, 800 + '\n[output truncated]'.length);
+  assert.ok(out.endsWith('[output truncated]'));
+});
+
+test('formatNotebookCellsForCodeAi appends truncated outputs after the source', () => {
+  const shapeCell = {
+    cell_type: 'code',
+    source: 'xenc.shape',
+    outputs: [{ output_type: 'stream', name: 'stdout', text: 'torch.Size([5, 27])\n' }],
+  };
+  const { parts } = formatNotebookCellsForCodeAi([shapeCell], null);
+  assert.equal(parts.length, 1);
+  assert.match(parts[0], /^--- cell 0 \(code\) ---\nxenc\.shape\n\[outputs\]\ntorch\.Size\(\[5, 27\]\)/);
+  // Markdown cells have no outputs; code cells without outputs are unchanged.
+  const { parts: plain } = formatNotebookCellsForCodeAi([mdCell, importCell], null);
+  assert.doesNotMatch(plain.join('\n'), /\[outputs\]/);
+  // Outputs can be opted out.
+  const { parts: noOut } = formatNotebookCellsForCodeAi([shapeCell], null, AI_CODE_CONTEXT_CHARS, { includeOutputs: false });
+  assert.doesNotMatch(noOut.join('\n'), /\[outputs\]/);
 });

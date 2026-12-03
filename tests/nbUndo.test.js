@@ -60,6 +60,20 @@ test('edit/add/delete/append entries hold the cell object', () => {
     { kind: 'append', msgIndex: 1, cell: cellB });
 });
 
+test('replace/append entries carry the AI thread only when given (md)', () => {
+  assert.deepEqual(replaceUndoEntry({
+    msgIndex: 0, cell: cellA, prevSource: 'x = 1\n', prevOutputs: [], prevExecutionCount: null,
+    prevTarget: null, thread: 'md',
+  }).thread, 'md');
+  assert.deepEqual(appendUndoEntry({ msgIndex: 1, cell: cellB, thread: 'md' }),
+    { kind: 'append', msgIndex: 1, cell: cellB, thread: 'md' });
+  // No thread means the Code AI thread — the entry shape is unchanged.
+  assert.ok(!('thread' in replaceUndoEntry({
+    msgIndex: 0, cell: cellA, prevSource: 'x = 1\n', prevOutputs: [], prevExecutionCount: null,
+    prevTarget: null,
+  })));
+});
+
 test('normalizeCellSource joins string[] sources', () => {
   assert.equal(normalizeCellSource(['a = 1\n', 'b = 2']), 'a = 1\nb = 2');
   assert.equal(normalizeCellSource('x'), 'x');
