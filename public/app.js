@@ -45,6 +45,11 @@ import {
   storedPageOrDefault, recordVideoPosition, videoPositionFor,
 } from './readingPosition.js';
 import {
+  emptyNotebookPositionStore, parseNotebookPositionStore,
+  recordNotebookPosition, resolveNotebookPosition,
+  notebookCellFingerprint,
+} from './notebookPosition.js';
+import {
   ensureYoutubeApi, createVideoPlayer, youtubeEmbedUrlWithStart,
   YT_PLAYER_STATES, VIDEO_POSITION_SAVE_MS,
 } from './youtubePlayer.js';
@@ -341,6 +346,19 @@ const state = {
   // not overwrite those sources' stored pages with the untouched top
   // until the reader really moves in them. Session-only, never stored.
   positionEstablished: new Set(),
+  // Notebook position: which cell he was on, per notebook (see
+  // public/notebookPosition.js). Same spirit as the reading position —
+  // per-browser viewing state in localStorage, never in the .ipynb
+  // files. restoringNbPosition is not needed: the restore scroll records
+  // the restored cell itself, and the debounced save is tied to its
+  // notebook key (see scheduleNbPositionSave).
+  notebookPositions: emptyNotebookPositionStore(),
+  // Notebook keys whose cell position this session has established — by
+  // a restore or a real scroll of #notebook-body. A fresh open leaves
+  // the notebook at the top, and the save must not overwrite its stored
+  // cell with that untouched top until he really moves in it.
+  // Session-only, never stored.
+  notebookPositionEstablished: new Set(),
   // Labs (v1.1): chapters from GET .../labs; labTabs are labs opened as
   // notebook tabs. activeTabKind 'note' | 'lab' decides the save endpoint.
   // The Labs index lives behind the tab-bar + menu (no visible section).
@@ -441,6 +459,8 @@ function resetReaderState() {
   state.readingPosition = emptyReadingPosition();
   state.restoringPosition = false;
   state.positionEstablished = new Set();
+  state.notebookPositions = emptyNotebookPositionStore();
+  state.notebookPositionEstablished = new Set();
   state.labs = [];
   state.labTabs = [];
   state.activeTabKind = 'note';
@@ -731,6 +751,7 @@ async function renderAdminPage() {
 window.addEventListener('beforeunload', () => {
   try { saveReadingPosition(); } catch { /* ignore */ }
   try { saveVideoPosition(); } catch { /* ignore */ }
+  try { saveNotebookPositionNow(); } catch { /* ignore */ }
 });
 
 /* Zoom shortcuts (bound once): Cmd/Ctrl + +/- zooms the reading pane's
@@ -2131,6 +2152,10 @@ function openAiPreviewModal(file, title, proposal, opts = {}) {
 /* ---------------- reader ---------------- */
 
 async function openProject(slug) {
+  // Leaving the current project: record the notebook cell he is on
+  // before the reader state (and the DOM) is reset for the new project.
+  saveNotebookPositionNow();
+  cancelNbPositionSave();
   resetReaderState();
   view.innerHTML = `<div class="view-error"><p>Loading project…</p></div>`;
   let project;
@@ -2205,6 +2230,9 @@ async function openProject(slug) {
   // clears the flag when it finishes.
   loadReadingPosition();
   state.restoringPosition = true;
+  // Notebook position: load the stored per-notebook cells before the
+  // active tab loads — its loader sets the restore flag from this store.
+  loadNotebookPositions();
 
   // Management page → Edit notes.md: open it as an editable tab this once
   // (pendingNotesMdEditSlug is set by the Manage page and consumed here).
@@ -2702,7 +2730,12 @@ function applyReaderLayout({ save = true } = {}) {
   if (filesDivider) { filesDivider.style.gridColumn = '8'; filesDivider.style.gridRow = '2'; }
   // Cell editors measure 0 while hidden; re-fit them the moment the
   // working pane comes back into view (preset / panel toggle).
-  if (state.panels.notebook && notebookWasHidden) fitCellEditors();
+  if (state.panels.notebook && notebookWasHidden) {
+    fitCellEditors();
+    // A notebook opened while the pane was hidden could not measure its
+    // cells for the position restore — retry now that it is visible.
+    restorePendingNbPosition();
+  }
   const dividerVisible = {
     'divider-nav': state.panels.nav && state.panels.reading,
     'divider-reading': state.panels.reading && state.panels.notebook,
@@ -4970,6 +5003,10 @@ function clearActiveNote() {
 }
 
 async function loadNote(name) {
+  // Leaving the current notebook: record the cell he is on before the
+  // new one replaces it (the DOM still shows the old notebook here).
+  saveNotebookPositionNow();
+  cancelNbPositionSave();
   // notes.md is read-only: it never opens in the right pane — EXCEPT when
   // the Management page's Edit action asked for it (state.notesMdEditing).
   // Then it loads as a normal editable tab. Otherwise show it in the left
@@ -5003,6 +5040,8 @@ async function loadNote(name) {
     if (!Array.isArray(state.activeNotebook.cells)) state.activeNotebook.cells = [];
     state.headings = headingsFromNotebook(state.activeNotebook);
     resetExecCounter();
+    // A genuine open: renderIpynbBody returns to the cell he was on.
+    pendingNbPositionKey = notebookKey();
   } else {
     state.headings = headingsFromMarkdown(content);
   }
@@ -5710,6 +5749,10 @@ async function openLab(chapter, name) {
 }
 
 async function loadLab(chapter, name) {
+  // Leaving the current notebook: record the cell he is on before the
+  // new one replaces it (the DOM still shows the old notebook here).
+  saveNotebookPositionNow();
+  cancelNbPositionSave();
   const slug = state.project.slug;
   // Same activation token as loadNote: last requested wins.
   const token = ++activationSeq;
@@ -5734,6 +5777,8 @@ async function loadLab(chapter, name) {
   if (!Array.isArray(state.activeNotebook.cells)) state.activeNotebook.cells = [];
   state.headings = headingsFromNotebook(state.activeNotebook);
   resetExecCounter();
+  // A genuine open: renderIpynbBody returns to the cell he was on.
+  pendingNbPositionKey = notebookKey();
   persistWorkTabs(); // the active tab changed
 }
 
@@ -5833,6 +5878,10 @@ async function openSectionNotebook(sectionId, name) {
 }
 
 async function loadSectionNotebook(sectionId, name) {
+  // Leaving the current notebook: record the cell he is on before the
+  // new one replaces it (the DOM still shows the old notebook here).
+  saveNotebookPositionNow();
+  cancelNbPositionSave();
   const slug = state.project.slug;
   // Same activation token as loadNote/loadLab: last requested wins.
   const token = ++activationSeq;
@@ -5856,6 +5905,8 @@ async function loadSectionNotebook(sectionId, name) {
   if (!Array.isArray(state.activeNotebook.cells)) state.activeNotebook.cells = [];
   state.headings = headingsFromNotebook(state.activeNotebook);
   resetExecCounter();
+  // A genuine open: renderIpynbBody returns to the cell he was on.
+  pendingNbPositionKey = notebookKey();
   persistWorkTabs(); // the active tab changed
 }
 
@@ -7084,6 +7135,159 @@ function captureNbScrollTop() {
   pendingNbScrollTop = body ? body.scrollTop : null;
 }
 
+/* ---------------- per-notebook last-viewed cell ---------------- */
+// Which cell he was on, per notebook (see public/notebookPosition.js):
+// one localStorage entry per project, keyed by notebookKey(). The
+// notebook files are never touched — viewing position is browser-local,
+// exactly like the reading position. Restore happens ONLY on notebook
+// open (the loaders set pendingNbPositionKey); re-renders from add /
+// delete / AI Apply never set it, so they never jump the view — the
+// pendingNbScrollTop scroll fix owns those.
+// Save triggers: a debounced scroll on #notebook-body, and a synchronous
+// save when leaving the notebook (loader start, project switch,
+// beforeunload) so a switch that never scrolled still records it.
+// A fresh open at the top is never recorded: the save skips a notebook
+// whose position this session has not established and that sits on its
+// first cell — otherwise opening a notebook would overwrite its stored
+// cell with the untouched top before the restore runs.
+let pendingNbPositionKey = null;
+let nbPositionSaveTimer = null;
+let nbPositionSaveKey = null;
+let nbPositionScrollWatch = false;
+
+function notebookPositionStorageKey() {
+  return `nm-notebook-position:${state.project?.slug || 'default'}`;
+}
+
+function loadNotebookPositions() {
+  try {
+    state.notebookPositions = parseNotebookPositionStore(
+      window.localStorage.getItem(notebookPositionStorageKey()),
+    );
+  } catch {
+    state.notebookPositions = emptyNotebookPositionStore();
+  }
+}
+
+function markNbPositionEstablished(key) {
+  if (key) state.notebookPositionEstablished.add(String(key));
+}
+
+function isNbPositionEstablished(key) {
+  return state.notebookPositionEstablished.has(String(key));
+}
+
+// The first cell at least partly visible in #notebook-body: the topmost
+// cell whose bottom edge is below the viewport top, with an 8px threshold
+// so a 1px sliver does not count. Returns { index, id, fingerprint } or
+// null when the body holds no cells (markdown note, empty notebook).
+function firstVisibleNbCell() {
+  const body = $('#notebook-body', view);
+  if (!body || state.activeNoteKind !== 'ipynb' || !state.activeNotebook) return null;
+  const cells = state.activeNotebook.cells || [];
+  if (!cells.length) return null;
+  const bodyTop = body.getBoundingClientRect().top;
+  const els = $$('#nb-cells .nb-cell', body);
+  for (const el of els) {
+    const idx = Number(el.dataset.nbIndex);
+    if (!Number.isInteger(idx) || idx < 0 || idx >= cells.length) continue;
+    if (el.getBoundingClientRect().bottom - bodyTop > 8) {
+      const cell = cells[idx];
+      return {
+        index: idx,
+        id: typeof cell.id === 'string' ? cell.id : undefined,
+        fingerprint: notebookCellFingerprint(nbCellSource(cell)),
+      };
+    }
+  }
+  return null;
+}
+
+// Record the cell he is on right now, for the current notebook. The
+// untouched-top guard (see above) keeps a fresh open from clobbering
+// its stored cell. Only writes when the store actually changed.
+function saveNotebookPositionNow() {
+  const key = state.activeNoteKind === 'ipynb' && state.activeNotebook ? notebookKey() : null;
+  if (!key) return;
+  const cell = firstVisibleNbCell();
+  if (!cell) return;
+  if (cell.index === 0 && !isNbPositionEstablished(key)) return;
+  const next = recordNotebookPosition(state.notebookPositions, { key, cell });
+  const prevJson = JSON.stringify(state.notebookPositions);
+  state.notebookPositions = next;
+  if (JSON.stringify(next) === prevJson) return;
+  try {
+    window.localStorage.setItem(notebookPositionStorageKey(), JSON.stringify(next));
+  } catch {
+    // Storage unavailable — the position simply does not persist.
+  }
+}
+
+// Debounced scroll save, tied to the notebook it was scheduled for: if
+// he switched notebooks inside the 300ms window, the timer fires for a
+// different notebook and must not write anything.
+function scheduleNbPositionSave() {
+  const key = notebookKey();
+  markNbPositionEstablished(key);
+  if (nbPositionSaveTimer) clearTimeout(nbPositionSaveTimer);
+  nbPositionSaveKey = key;
+  nbPositionSaveTimer = setTimeout(() => {
+    nbPositionSaveTimer = null;
+    if (notebookKey() !== nbPositionSaveKey) return;
+    if (state.activeNoteKind !== 'ipynb' || !state.activeNotebook) return;
+    saveNotebookPositionNow();
+  }, 300);
+}
+
+function cancelNbPositionSave() {
+  if (nbPositionSaveTimer) { clearTimeout(nbPositionSaveTimer); nbPositionSaveTimer = null; }
+  nbPositionSaveKey = null;
+}
+
+// Attempt the pending open-restore: resolve the stored cell for the
+// notebook the loaders just opened and scroll its top to the viewport
+// top (minus 8px breathing room). Runs after fitCellEditors() settles
+// the cell heights, so the cell tops are measured at their final
+// positions. Returns false when there is nothing to restore (no stored
+// cell, notebook changed underneath, or the pane is hidden so the cells
+// measure 0 — the flag stays set and the next render retries).
+function restorePendingNbPosition() {
+  if (pendingNbPositionKey == null || pendingNbPositionKey !== notebookKey()) {
+    pendingNbPositionKey = null;
+    return false;
+  }
+  const key = pendingNbPositionKey;
+  const cells = (state.activeNotebook?.cells || []).map((c) => ({
+    id: typeof c.id === 'string' ? c.id : undefined,
+    fingerprint: notebookCellFingerprint(nbCellSource(c)),
+  }));
+  const idx = resolveNotebookPosition(state.notebookPositions, key, cells);
+  pendingNbPositionKey = null;
+  if (idx == null) return false;
+  const body = $('#notebook-body', view);
+  const el = body?.querySelector(`#nb-cells .nb-cell[data-nb-index="${idx}"]`);
+  if (!el) return false;
+  const rect = el.getBoundingClientRect();
+  if (rect.height <= 0) { pendingNbPositionKey = key; return false; } // pane hidden: retry later
+  body.scrollTop = rect.top - body.getBoundingClientRect().top + body.scrollTop - 8;
+  markNbPositionEstablished(key);
+  return true;
+}
+
+// The #notebook-body element is rebuilt on every renderNotebookPane, so
+// a listener on the element itself would not survive — watch scrolls at
+// the document level (capture phase, like the completion popup's watch)
+// and filter by target instead. Registered once.
+function watchNbPositionScroll() {
+  if (nbPositionScrollWatch) return;
+  nbPositionScrollWatch = true;
+  document.addEventListener('scroll', (e) => {
+    if (!e.target || e.target.id !== 'notebook-body') return;
+    if (state.activeNoteKind !== 'ipynb' || !state.activeNotebook) return;
+    scheduleNbPositionSave();
+  }, true);
+}
+
 /* ---------------- Python code completion (Jedi-backed) ---------------- */
 // IDE-style completion for Python code cells only (Java/JS have no
 // engine for this yet). Typing '.' (or Ctrl+Space) asks POST
@@ -7618,6 +7822,12 @@ function renderIpynbBody(body) {
   if (pendingNbScrollTop != null) {
     body.scrollTop = pendingNbScrollTop;
     pendingNbScrollTop = null;
+    pendingNbPositionKey = null; // an in-session scroll owns the view, not the stored cell
+  } else {
+    // Notebook open only (the loaders set pendingNbPositionKey):
+    // return to the cell he was on last time. Re-renders never set the
+    // flag, so add/delete/AI Apply never jump the view.
+    restorePendingNbPosition();
   }
 }
 
@@ -8849,3 +9059,9 @@ document.addEventListener('keydown', (e) => {
 initThemeToggle();
 initSync();
 route();
+
+// Notebook scroll watch: debounced per-notebook cell save (registered
+// once, here at boot so its module-level lets are initialized; the
+// #notebook-body element itself is rebuilt on every pane render, so
+// the watch lives at the document level, not on the element).
+watchNbPositionScroll();
