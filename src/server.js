@@ -58,6 +58,8 @@ import { ensurePdf, isConvertibleDoc } from './convertDocument.js';
 import { createZip } from './zipStore.js';
 import { readAiCalls } from './aiCallLog.js';
 import { recordSyncLog, listSyncLog } from './syncLog.js';
+import { completeJavaScript } from './jsComplete.js';
+import { completeJava } from './javaComplete.js';
 import { buildDataExport, applyDataImport } from './dataExport.js';
 import {
   SECTION_NOTEBOOKS_DIR, SECTION_ID_RE,
@@ -2852,18 +2854,20 @@ async function runCommand(cmd, args, cwd, env = {}) {
   }
 }
 
-// ---- Python code completion (Jedi, static analysis — never executes
-// user code) ----
+// ---- Code completion (static analysis — never executes user code) ----
 // POST /api/complete {language, code, line, column} →
-//   {completions: [{name, type, description}]} (Jedi's order, ≤50).
+//   {completions: [{name, type, description}]} (≤50).
 // line is 1-based, column is 0-based chars-before-cursor on that line.
-// Completion must never break typing: any runner failure degrades to
+// Engines: python → Jedi (completeRunner.py), javascript → the
+// TypeScript compiler API (jsComplete.js), java → a heuristic
+// declaration parser (javaComplete.js — no real type inference).
+// Completion must never break typing: any engine failure degrades to
 // an empty list (logged) instead of an error status.
 app.post('/api/complete', async (req, res, next) => {
   try {
     const { language, code, line, column } = req.body ?? {};
-    if (language !== 'python') {
-      return res.status(400).json({ error: 'language must be python' });
+    if (!['python', 'javascript', 'java'].includes(language)) {
+      return res.status(400).json({ error: 'language must be python, javascript, or java' });
     }
     if (typeof code !== 'string' || !code.trim()) {
       return res.status(400).json({ error: 'code must be a non-empty string' });
@@ -2877,6 +2881,23 @@ app.post('/api/complete', async (req, res, next) => {
     }
     if (!Number.isInteger(column) || column < 0 || column > lines[line - 1].length) {
       return res.status(400).json({ error: 'column must be within its line' });
+    }
+
+    if (language === 'javascript') {
+      try {
+        return res.json({ completions: completeJavaScript(code, line, column) });
+      } catch (err) {
+        console.error('complete javascript failed:', String((err && err.message) || err).slice(0, 500));
+        return res.json({ completions: [] });
+      }
+    }
+    if (language === 'java') {
+      try {
+        return res.json({ completions: completeJava(code, line, column) });
+      } catch (err) {
+        console.error('complete java failed:', String((err && err.message) || err).slice(0, 500));
+        return res.json({ completions: [] });
+      }
     }
 
     const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'note-mate-complete-'));
@@ -2903,18 +2924,19 @@ app.post('/api/complete', async (req, res, next) => {
   }
 });
 
-// ---- Inline ghost completion (LLM, Python only) ----
+// ---- Inline ghost completion (LLM, Python / JavaScript / Java) ----
 // POST /api/inline-suggest {language, code, line, column} → {suggestion}:
 // the rest of the current line after the cursor, for the editor's ghost
 // text. Same validation as /api/complete. Local first: Ollama on the Mac
-// host (fill-in-the-middle — the ghost cursor has code on both sides),
-// Gemini as the fallback when Ollama is unavailable, slow, or returns
-// nothing. The model reply is reduced to its first line, fences
-// stripped, with the already-typed prefix removed when the model echoed
-// the whole line. A suggestion must never break typing: an unconfigured
-// LLM, a timeout and any failure degrade to {suggestion: ''} (logged)
-// instead of an error status — and these keystroke-level calls are NOT
-// written to the AI calls log (generateText is called without opts.log).
+// host (fill-in-the-middle — the ghost cursor has code on both sides;
+// the FIM prompt is language-agnostic), Gemini as the fallback when
+// Ollama is unavailable, slow, or returns nothing. The model reply is
+// reduced to its first line, fences stripped, with the already-typed
+// prefix removed when the model echoed the whole line. A suggestion
+// must never break typing: an unconfigured LLM, a timeout and any
+// failure degrade to {suggestion: ''} (logged) instead of an error
+// status — and these keystroke-level calls are NOT written to the AI
+// calls log (generateText is called without opts.log).
 const INLINE_SUGGEST_TIMEOUT_MS = 8000;
 // Ollama knobs, read at request time (not module load) so tests can
 // override them. The container reaches the Mac host via
@@ -2968,11 +2990,25 @@ export function cleanInlineSuggestion(raw, prefix) {
   return first;
 }
 
+/* The Gemini fallback prompt for the ghost: the language name and the
+   fence tag follow the requested language. (Ollama's FIM prompt needs
+   no language — the same tokens work for every language.) */
+const INLINE_SUGGEST_LANG = {
+  python: { name: 'Python', fence: 'python' },
+  javascript: { name: 'JavaScript', fence: 'javascript' },
+  java: { name: 'Java', fence: 'java' },
+};
+
+export function inlineSuggestPrompt(language, before) {
+  const lang = INLINE_SUGGEST_LANG[language] ?? INLINE_SUGGEST_LANG.python;
+  return `Complete the current line of ${lang.name} code. Return ONLY the text that continues the line after the cursor — no explanation, no markdown fences, no extra lines of code.\n\nCode before the cursor:\n\`\`\`${lang.fence}\n${before}\n\`\`\``;
+}
+
 app.post('/api/inline-suggest', async (req, res, next) => {
   try {
     const { language, code, line, column } = req.body ?? {};
-    if (language !== 'python') {
-      return res.status(400).json({ error: 'language must be python' });
+    if (!['python', 'javascript', 'java'].includes(language)) {
+      return res.status(400).json({ error: 'language must be python, javascript, or java' });
     }
     if (typeof code !== 'string' || !code.trim()) {
       return res.status(400).json({ error: 'code must be a non-empty string' });
@@ -3002,7 +3038,7 @@ app.post('/api/inline-suggest', async (req, res, next) => {
       const suggestion = cleanInlineSuggestion(ollamaRaw, prefix);
       if (suggestion) return res.json({ suggestion });
     }
-    const prompt = `Complete the current line of Python code. Return ONLY the text that continues the line after the cursor — no explanation, no markdown fences, no extra lines of code.\n\nCode before the cursor:\n\`\`\`python\n${before}\n\`\`\``;
+    const prompt = inlineSuggestPrompt(language, before);
     let raw;
     try {
       raw = await Promise.race([

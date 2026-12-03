@@ -36,7 +36,7 @@ const names = (json) => (json.completions ?? []).map((c) => c.name);
 
 test('POST /api/complete: 400 on bad language / missing / empty / oversize code', async () => {
   const cases = [
-    [{ language: 'java', code: 'x.', line: 1, column: 2 }, /language must be python/],
+    [{ language: 'ruby', code: 'x.', line: 1, column: 2 }, /language must be python, javascript, or java/],
     [{ language: 'python', line: 1, column: 0 }, /code must be a non-empty string/],
     [{ language: 'python', code: '   ', line: 1, column: 0 }, /code must be a non-empty string/],
     [{ language: 'python', code: 'x'.repeat(200 * 1024 + 1), line: 1, column: 1 }, /exceeds/],
@@ -119,4 +119,89 @@ test('POST /api/complete: bare-name completion offers names in scope', async () 
   const { status, json } = await post({ language: 'python', code: 'import json\njs', line: 2, column: 2 });
   assert.equal(status, 200, JSON.stringify(json));
   assert.ok(names(json).includes('json'), JSON.stringify(names(json)));
+});
+
+// ---- JavaScript (TypeScript LanguageService) ----
+
+test('POST /api/complete: javascript array methods', async () => {
+  const { status, json } = await post({ language: 'javascript', code: 'const arr = [1, 2, 3];\narr.', line: 2, column: 4 });
+  assert.equal(status, 200, JSON.stringify(json));
+  assert.ok(names(json).includes('map'), JSON.stringify(names(json)));
+  assert.ok(names(json).includes('filter'), JSON.stringify(names(json)));
+  assert.ok(names(json).includes('length'), JSON.stringify(names(json)));
+  assert.ok(json.completions.length <= 50);
+  for (const c of json.completions) {
+    assert.equal(typeof c.name, 'string');
+    assert.equal(typeof c.type, 'string');
+    assert.equal(typeof c.description, 'string');
+  }
+});
+
+test('POST /api/complete: javascript object own properties', async () => {
+  const { status, json } = await post({
+    language: 'javascript',
+    code: "const user = { name: 'Ann', age: 30 };\nuser.",
+    line: 2, column: 5,
+  });
+  assert.equal(status, 200, JSON.stringify(json));
+  assert.ok(names(json).includes('name'), JSON.stringify(names(json)));
+  assert.ok(names(json).includes('age'), JSON.stringify(names(json)));
+});
+
+test('POST /api/complete: javascript bare prefix offers own function names', async () => {
+  const { status, json } = await post({
+    language: 'javascript',
+    code: 'function greet(n) { return "hi " + n; }\ngr',
+    line: 2, column: 2,
+  });
+  assert.equal(status, 200, JSON.stringify(json));
+  assert.ok(names(json).includes('greet'), JSON.stringify(names(json)));
+});
+
+test('POST /api/complete: javascript unknown receiver completes to nothing', async () => {
+  const { status, json } = await post({ language: 'javascript', code: 'nosuchname_xyz.', line: 1, column: 15 });
+  assert.equal(status, 200, JSON.stringify(json));
+  assert.deepEqual(json.completions, []);
+});
+
+// ---- Java (heuristic declaration parser) ----
+
+test('POST /api/complete: java String members from a declaration', async () => {
+  const code = 'String s = "hi";\ns.';
+  const { status, json } = await post({ language: 'java', code, line: 2, column: 2 });
+  assert.equal(status, 200, JSON.stringify(json));
+  assert.ok(names(json).includes('length'), JSON.stringify(names(json)));
+  assert.ok(names(json).includes('charAt'), JSON.stringify(names(json)));
+  assert.ok(names(json).includes('substring'), JSON.stringify(names(json)));
+  assert.ok(!names(json).includes('valueOf'), JSON.stringify(names(json))); // static, not instance
+  assert.ok(json.completions.length <= 50);
+  for (const c of json.completions) {
+    assert.equal(typeof c.name, 'string');
+    assert.equal(typeof c.type, 'string');
+    assert.equal(typeof c.description, 'string');
+  }
+});
+
+test('POST /api/complete: java generic collection members', async () => {
+  const code = 'import java.util.ArrayList;\nArrayList<String> list = new ArrayList<>();\nlist.';
+  const { status, json } = await post({ language: 'java', code, line: 3, column: 5 });
+  assert.equal(status, 200, JSON.stringify(json));
+  assert.ok(names(json).includes('add'), JSON.stringify(names(json)));
+  assert.ok(names(json).includes('get'), JSON.stringify(names(json)));
+  assert.ok(names(json).includes('size'), JSON.stringify(names(json)));
+});
+
+test('POST /api/complete: java bare prefix offers declared names and classes', async () => {
+  const code = 'String s = "hi";\nStr';
+  const { status, json } = await post({ language: 'java', code, line: 2, column: 3 });
+  assert.equal(status, 200, JSON.stringify(json));
+  assert.ok(names(json).includes('String'), JSON.stringify(names(json)));
+  assert.ok(names(json).includes('StringBuilder'), JSON.stringify(names(json)));
+});
+
+test('POST /api/complete: java unknown receiver completes to nothing', async () => {
+  const code = 'int a = 1;\nx.';
+  const { status, json } = await post({ language: 'java', code, line: 2, column: 2 });
+  assert.equal(status, 200, JSON.stringify(json));
+  assert.deepEqual(json.completions, []);
 });

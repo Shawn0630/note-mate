@@ -15,7 +15,7 @@ process.env.LLM_ENV_FILE = path.join(tmp, 'no-such.env');
 // back to Gemini exactly as before. The Ollama tests override per-test.
 process.env.OLLAMA_HOST = 'http://127.0.0.1:1';
 
-const { default: app } = await import('../src/server.js');
+const { default: app, inlineSuggestPrompt } = await import('../src/server.js');
 
 let server;
 let base;
@@ -92,7 +92,7 @@ const withOllama = async (behavior, fn) => {
 
 test('POST /api/inline-suggest: 400 on bad language / missing / empty / oversize code', async () => {
   const cases = [
-    [{ language: 'java', code: 'x.', line: 1, column: 2 }, /language must be python/],
+    [{ language: 'ruby', code: 'x.', line: 1, column: 2 }, /language must be python, javascript, or java/],
     [{ language: 'python', line: 1, column: 0 }, /code must be a non-empty string/],
     [{ language: 'python', code: '   ', line: 1, column: 0 }, /code must be a non-empty string/],
     [{ language: 'python', code: 'x'.repeat(200 * 1024 + 1), line: 1, column: 1 }, /exceeds/],
@@ -221,4 +221,45 @@ test('POST /api/inline-suggest: Ollama hang times out and falls back to Gemini',
       });
     });
   });
+});
+
+// ---- JavaScript / Java ghosts (same Ollama-first chain) ----
+
+test('POST /api/inline-suggest: javascript ghost comes from Ollama', async () => {
+  await withStub('arr.map.gemini()', async () => {
+    await withOllama({ status: 200, body: { response: '.filter(Boolean)' } }, async () => {
+      const { status, json } = await post({
+        language: 'javascript', code: 'const arr = [1, 2, 3];\narr.map', line: 2, column: 7,
+      });
+      assert.equal(status, 200, JSON.stringify(json));
+      assert.equal(json.suggestion, '.filter(Boolean)');
+    });
+  });
+  // The FIM prompt is language-agnostic: same tokens, JS code inside.
+  assert.equal(ollamaLastBody.prompt,
+    '<|fim_prefix|>const arr = [1, 2, 3];\narr.map<|fim_suffix|><|fim_middle|>');
+});
+
+test('POST /api/inline-suggest: java ghost falls back to Gemini when Ollama is down', async () => {
+  await withStub('s.length()', async () => {
+    await withEnv({ OLLAMA_HOST: 'http://127.0.0.1:1' }, async () => {
+      const { status, json } = await post({
+        language: 'java', code: 'String s = "hi";\ns', line: 2, column: 1,
+      });
+      assert.equal(status, 200, JSON.stringify(json));
+      assert.equal(json.suggestion, '.length()');
+    });
+  });
+});
+
+test('inlineSuggestPrompt names the language in the prompt and the fence', () => {
+  const py = inlineSuggestPrompt('python', 'x = torch');
+  assert.match(py, /current line of Python code/);
+  assert.match(py, /```python\nx = torch\n```/);
+  const js = inlineSuggestPrompt('javascript', 'arr.map');
+  assert.match(js, /current line of JavaScript code/);
+  assert.match(js, /```javascript\narr\.map\n```/);
+  const java = inlineSuggestPrompt('java', 's');
+  assert.match(java, /current line of Java code/);
+  assert.match(java, /```java\ns\n```/);
 });

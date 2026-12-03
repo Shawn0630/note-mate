@@ -7437,10 +7437,9 @@ function watchNbPositionScroll() {
 }
 
 /* ---------------- Python code completion (Jedi-backed) ---------------- */
-// IDE-style completion for Python code cells only (Java/JS have no
-// engine for this yet). Typing '.' (or Ctrl+Space) asks POST
-// /api/complete, which runs Jedi static analysis server-side — the
-// code is never executed. The popup is one reusable fixed-position
+// IDE-style completion for code cells: Python via Jedi, JavaScript via
+// the TypeScript compiler API, Java via a heuristic declaration parser
+// (see POST /api/complete) — the popup is one reusable fixed-position
 // element in document.body (never inside #notebook-body, so a
 // re-render cannot strand it); it closes on Esc, blur, notebook
 // scroll and any re-render.
@@ -7486,12 +7485,13 @@ function closeNbComplete() {
 // The identifier (if any) right before the caret: {start, prefix}, or
 // null when the cursor is not in a completable position (after a space,
 // '(', newline…). A bare word counts (Ctrl+Space case); right after a
-// dot the prefix is '' and every member matches.
+// dot the prefix is '' and every member matches. `$` is a valid
+// identifier character in JavaScript and Java.
 function nbCompletePrefix(ta) {
   if (ta.selectionStart !== ta.selectionEnd) return null;
   const before = ta.value.slice(0, ta.selectionStart);
-  if (!/[A-Za-z0-9_.)\]]$/.test(before)) return null;
-  const m = before.match(/([A-Za-z0-9_]*)$/);
+  if (!/[A-Za-z0-9_$.)\]]$/.test(before)) return null;
+  const m = before.match(/([A-Za-z0-9_$]*)$/);
   const prefix = m ? m[1] : '';
   return { start: ta.selectionStart - prefix.length, prefix };
 }
@@ -7541,7 +7541,7 @@ function nbCursorPos(code, offset) {
   };
 }
 
-async function requestNbComplete(ta, cell, idx) {
+async function requestNbComplete(ta, cell, idx, lang) {
   const mySeq = ++nbCompleteSeq;
   const nb = state.activeNotebook;
   if (!nb || !nb.cells) return;
@@ -7549,7 +7549,7 @@ async function requestNbComplete(ta, cell, idx) {
   const { line, column } = nbCursorPos(code, cellStart + ta.selectionStart);
   let data;
   try {
-    data = await apiJson('/api/complete', 'POST', { language: 'python', code, line, column });
+    data = await apiJson('/api/complete', 'POST', { language: lang, code, line, column });
   } catch { return; } // completion never breaks typing
   if (mySeq !== nbCompleteSeq) return; // superseded or closed meanwhile
   if (!ta.isConnected || document.activeElement !== ta) return;
@@ -7558,9 +7558,9 @@ async function requestNbComplete(ta, cell, idx) {
   openNbComplete(ta, cell, idx, items);
 }
 
-function scheduleNbComplete(ta, cell, idx) {
+function scheduleNbComplete(ta, cell, idx, lang) {
   if (nbCompleteTimer) clearTimeout(nbCompleteTimer);
-  nbCompleteTimer = setTimeout(() => { nbCompleteTimer = null; requestNbComplete(ta, cell, idx); }, NB_COMPLETE_DEBOUNCE_MS);
+  nbCompleteTimer = setTimeout(() => { nbCompleteTimer = null; requestNbComplete(ta, cell, idx, lang); }, NB_COMPLETE_DEBOUNCE_MS);
 }
 
 function openNbComplete(ta, cell, idx, items) {
@@ -7679,28 +7679,28 @@ function acceptNbComplete(item) {
   ta.dispatchEvent(new Event('input', { bubbles: true }));
 }
 
-// Wire completion onto one Python code-cell textarea.
-function attachNbComplete(ta, cell, idx) {
+// Wire completion onto one code-cell textarea.
+function attachNbComplete(ta, cell, idx, lang) {
   ta.addEventListener('input', (e) => {
     if (nbCompleteState && nbCompleteState.ta === ta) {
       // Popup open: narrow it, re-request on a new '.', close on
       // anything that leaves the expression (space, paren, newline).
-      if (e.data === '.') { scheduleNbComplete(ta, cell, idx); return; }
-      if (e.data && /^[\w]$/.test(e.data)) { filterNbComplete(ta); return; }
+      if (e.data === '.') { scheduleNbComplete(ta, cell, idx, lang); return; }
+      if (e.data && /^[\w$]$/.test(e.data)) { filterNbComplete(ta); return; }
       if (e.inputType && e.inputType.startsWith('deleteContent')) { filterNbComplete(ta); return; }
       closeNbComplete();
       return;
     }
     // Popup closed: a '.' after an identifier/subscript/call opens it.
     const before = ta.value.slice(0, ta.selectionStart);
-    if (!/[A-Za-z0-9_)\]]\.$/.test(before)) return;
-    scheduleNbComplete(ta, cell, idx);
+    if (!/[A-Za-z0-9_$)\]]\.$/.test(before)) return;
+    scheduleNbComplete(ta, cell, idx, lang);
   });
   ta.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key === ' ') {
       e.preventDefault();
       clearNbGhost(ta);
-      requestNbComplete(ta, cell, idx);
+      requestNbComplete(ta, cell, idx, lang);
       return;
     }
     const st = nbCompleteState;
@@ -7811,7 +7811,7 @@ function indentNbSelection(ta, outdent) {
   ta.dispatchEvent(new Event('input', { bubbles: true }));
 }
 
-/* ---------------- inline ghost completion (LLM, Python only) ---------------- */
+/* ---------------- inline ghost completion (LLM, Python / JavaScript / Java) ---------------- */
 // Ghost text: the rest of the current line, suggested by the LLM and shown
 // dimmed right after the caret in the highlight overlay. The textarea
 // value never holds the ghost — it lives only in nbGhostState and is
@@ -7841,16 +7841,16 @@ function clearNbGhost(ta) {
   if (had && ta && ta.isConnected) syncCodeHighlight(ta);
 }
 
-function scheduleNbGhost(ta, cell, idx) {
+function scheduleNbGhost(ta, cell, idx, lang) {
   if (nbGhostTimer) clearTimeout(nbGhostTimer);
-  nbGhostTimer = setTimeout(() => { nbGhostTimer = null; requestNbGhost(ta, cell, idx); }, NB_GHOST_DEBOUNCE_MS);
+  nbGhostTimer = setTimeout(() => { nbGhostTimer = null; requestNbGhost(ta, cell, idx, lang); }, NB_GHOST_DEBOUNCE_MS);
 }
 
-async function requestNbGhost(ta, cell, idx) {
+async function requestNbGhost(ta, cell, idx, lang) {
   const mySeq = ++nbGhostSeq;
   if (!ta.isConnected || document.activeElement !== ta) return;
-  // Only at the end of the line's typed content, with the Jedi popup
-  // closed and no ghost already showing.
+  // Only at the end of the line's typed content, with the completion
+  // popup closed and no ghost already showing.
   if (ta.selectionStart !== ta.selectionEnd) return;
   const pos = ta.selectionStart;
   if (pos < ta.value.length && ta.value[pos] !== '\n') return;
@@ -7862,7 +7862,7 @@ async function requestNbGhost(ta, cell, idx) {
   const { line, column } = nbCursorPos(code, cellStart + ta.selectionStart);
   let data;
   try {
-    data = await apiJson('/api/inline-suggest', 'POST', { language: 'python', code, line, column });
+    data = await apiJson('/api/inline-suggest', 'POST', { language: lang, code, line, column });
   } catch { return; } // a suggestion never breaks typing
   if (mySeq !== nbGhostSeq) return; // superseded or cancelled meanwhile
   if (!ta.isConnected || document.activeElement !== ta) return;
@@ -7892,17 +7892,17 @@ function acceptNbGhost(ta) {
   return true;
 }
 
-// Wire ghost completion onto one Python code-cell textarea. The input
+// Wire ghost completion onto one code-cell textarea. The input
 // listener runs after the main + completion ones: the highlight already
 // re-painted (dropping a stale ghost), so this only cancels in-flight
 // requests and re-arms the idle timer.
-function attachNbGhost(ta, cell, idx) {
+function attachNbGhost(ta, cell, idx, lang) {
   ta.addEventListener('input', () => {
     nbGhostSeq++;
     if (nbGhostTimer) { clearTimeout(nbGhostTimer); nbGhostTimer = null; }
     nbGhostState = null;
     if (nbGhostSuppressNext) { nbGhostSuppressNext = false; return; }
-    scheduleNbGhost(ta, cell, idx);
+    scheduleNbGhost(ta, cell, idx, lang);
   });
   // A caret move with no edit leaves no input event — drop the ghost so
   // it never sits at a stale position.
@@ -8055,10 +8055,12 @@ function renderIpynbBody(body) {
       ta.addEventListener('blur', () => { commitNbEdit(cell); saveNotebook(); });
       ta.addEventListener('focus', () => { state.editorFocused = true; nbEditBaselines.begin(cell, nbCellSource(cell)); });
       ta.addEventListener('blur', () => { state.editorFocused = false; });
-      // Python code completion (Jedi-backed popup) + inline ghost; other
-      // languages have no engine for these yet, but Tab still indents.
-      if (lang === 'python') { attachNbComplete(ta, cell, idx); attachNbGhost(ta, cell, idx); }
-      else attachNbTabIndent(ta);
+      // Code completion (popup) + inline ghost for every runnable
+      // language; other languages get Tab indent only.
+      if (lang === 'python' || lang === 'javascript' || lang === 'java') {
+        attachNbComplete(ta, cell, idx, lang);
+        attachNbGhost(ta, cell, idx, lang);
+      } else attachNbTabIndent(ta);
       renderCellOutputs($(`[data-cell-output="${idx}"]`, cellEl), cell);
       $(`[data-cell-run="${idx}"]`, cellEl).addEventListener('click', async (e) => {
         const btn = e.currentTarget;
