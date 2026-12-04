@@ -8832,6 +8832,18 @@ function aiCodeThread() {
   return thread;
 }
 
+/* Resolve an Apply target to its live cell: by object identity first (the
+   cell object survives adds/deletes above it, which shift indexes), by
+   stored index second. Returns null when the cell is gone. Identity only
+   finds the cell — the fingerprint check in Apply still guards the
+   content, so an edited cell is never clobbered. */
+function resolveAiTargetCell(target) {
+  if (!target) return null;
+  const cells = state.activeNotebook?.cells || [];
+  if (target.cell && cells.includes(target.cell)) return target.cell;
+  return Number.isInteger(target.index) ? cells[target.index] ?? null : null;
+}
+
 /* Pin a code cell as the Code AI context + Apply target: the ✨ AI button
    beside the cell. The panel opens on the Code AI tab with the cell shown
    as the target; Apply replaces this cell in place. Clearing the target
@@ -8843,10 +8855,14 @@ function pinAiCodeTarget(idx) {
     index: idx,
     label: targetCellLabel(cell),
     fingerprint: targetCellFingerprint(cell),
+    cell, // identity for Apply — see resolveAiTargetCell
   };
   state.aiTab = 'code';
   if (!state.panels.ai) toggleAiPanel();
   renderAiColumn();
+  // renderAiPanel skips the thread when the tab did not change, so without
+  // this the target chip would keep showing the previous cell.
+  renderAiCodeThread();
   markAiTargetCell();
   const input = $('#ai-code-prompt', view);
   if (input) input.focus();
@@ -9004,6 +9020,9 @@ async function askAiCode() {
   sendBtn.disabled = true;
   statusEl.textContent = 'Asking the AI…';
   renderAiCodeThread();
+  // Snapshot the pin NOW: the reply may land after the user has moved the
+  // pin to another cell, and the proposal belongs to the cell asked about.
+  const askedTarget = thread.target ? { ...thread.target } : null;
   try {
     const res = await apiJson(`/api/projects/${encodeURIComponent(state.project.slug)}/ai-code`, 'POST', {
       chapter: activeChapterTitle(),
@@ -9020,7 +9039,7 @@ async function askAiCode() {
     thread.messages.push({
       role: 'assistant', content: '', code: res.code || '', explanation: res.explanation || '',
       examples: Array.isArray(res.examples) ? res.examples : [],
-      applied: false, target: thread.target ? { ...thread.target } : null,
+      applied: false, target: askedTarget,
     });
     statusEl.textContent = res.chapter?.title ? `Drafted from “${res.chapter.title}”.` : 'Drafted.';
   } catch (err) {
@@ -9053,8 +9072,7 @@ async function applyAiCode(i) {
   // are untouched. notes.md is untouched — this writes the notebook only.
   commitAllNbEdits(); // open typing sessions commit before the Apply entry
   const target = msg.target;
-  const targetCell = target && Number.isInteger(target.index)
-    ? state.activeNotebook.cells[target.index] : null;
+  const targetCell = resolveAiTargetCell(target);
   const statusEl = $('#ai-code-status', view);
   if (targetCell && targetCell.cell_type === 'code'
     && targetCellFingerprint(targetCell) === target.fingerprint) {
@@ -9075,13 +9093,14 @@ async function applyAiCode(i) {
     // Keep the pin on the same cell so the user can iterate on it: its
     // fingerprint/label now describe the new source.
     thread.target = {
-      index: target.index,
+      index: state.activeNotebook.cells.indexOf(targetCell),
       label: targetCellLabel(targetCell),
       fingerprint: targetCellFingerprint(targetCell),
+      cell: targetCell,
     };
     renderAiCodeThread();
     renderNotebookBody();
-    const el = $(`#nb-cells .nb-cell[data-nb-index="${target.index}"]`, view);
+    const el = $(`#nb-cells .nb-cell[data-nb-index="${thread.target.index}"]`, view);
     if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
     if (statusEl) statusEl.textContent = 'Replaced the target cell in place.';
     return;
@@ -9132,10 +9151,14 @@ function pinAiMdTarget(idx) {
     index: idx,
     label: targetCellLabel(cell),
     fingerprint: targetCellFingerprint(cell),
+    cell, // identity for Apply — see resolveAiTargetCell
   };
   state.aiTab = 'markdown';
   if (!state.panels.ai) toggleAiPanel();
   renderAiColumn();
+  // renderAiPanel skips the thread when the tab did not change, so without
+  // this the target chip would keep showing the previous cell.
+  renderAiMdThread();
   markAiTargetCell();
   const input = $('#ai-md-prompt', view);
   if (input) input.focus();
@@ -9243,6 +9266,9 @@ async function askAiMd() {
   sendBtn.disabled = true;
   statusEl.textContent = 'Asking the AI…';
   renderAiMdThread();
+  // Snapshot the pin NOW: the reply may land after the user has moved the
+  // pin to another cell, and the proposal belongs to the cell asked about.
+  const askedTarget = thread.target ? { ...thread.target } : null;
   try {
     const res = await apiJson(`/api/projects/${encodeURIComponent(state.project.slug)}/ai-markdown`, 'POST', {
       chapter: activeChapterTitle(),
@@ -9257,7 +9283,7 @@ async function askAiMd() {
     });
     thread.messages.push({
       role: 'assistant', content: '', markdown: res.markdown || '',
-      applied: false, target: thread.target ? { ...thread.target } : null,
+      applied: false, target: askedTarget,
     });
     statusEl.textContent = res.chapter?.title ? `Drafted from “${res.chapter.title}”.` : 'Drafted.';
   } catch (err) {
@@ -9288,8 +9314,7 @@ async function applyAiMd(i) {
   // are untouched. notes.md is untouched — this writes the notebook only.
   commitAllNbEdits(); // open typing sessions commit before the Apply entry
   const target = msg.target;
-  const targetCell = target && Number.isInteger(target.index)
-    ? state.activeNotebook.cells[target.index] : null;
+  const targetCell = resolveAiTargetCell(target);
   const statusEl = $('#ai-md-status', view);
   if (targetCell && targetCell.cell_type === 'markdown'
     && targetCellFingerprint(targetCell) === target.fingerprint) {
@@ -9309,13 +9334,14 @@ async function applyAiMd(i) {
     // Keep the pin on the same cell so the user can iterate on it: its
     // fingerprint/label now describe the new source.
     thread.target = {
-      index: target.index,
+      index: state.activeNotebook.cells.indexOf(targetCell),
       label: targetCellLabel(targetCell),
       fingerprint: targetCellFingerprint(targetCell),
+      cell: targetCell,
     };
     renderAiMdThread();
     renderNotebookBody();
-    const el = $(`#nb-cells .nb-cell[data-nb-index="${target.index}"]`, view);
+    const el = $(`#nb-cells .nb-cell[data-nb-index="${thread.target.index}"]`, view);
     if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
     if (statusEl) statusEl.textContent = 'Replaced the target markdown cell in place.';
     return;
