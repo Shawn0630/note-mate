@@ -8025,7 +8025,8 @@ function renderIpynbBody(body) {
       <div class="nb-cell-card">
         <div class="nb-cell-head"><span>Markdown</span><span class="spacer"></span>
           <button type="button" class="rail-btn rail-btn-ai" data-cell-ai-md="${idx}" title="Ask Markdown AI about this cell">✨ AI</button>
-          <button type="button" data-md-edit="${idx}">Edit</button></div>
+          <button type="button" data-md-edit="${idx}">Edit</button>
+          <button type="button" data-cell-del="${idx}">Delete</button></div>
         <div class="md-preview" data-md-view="${idx}"></div>
         <div data-md-editor="${idx}" hidden>
           <textarea class="md-editor" rows="6" spellcheck="false"></textarea>
@@ -8035,7 +8036,8 @@ function renderIpynbBody(body) {
       const viewEl = $(`[data-md-view="${idx}"]`, cellEl);
       renderMdPreview(viewEl, nbCellSource(cell));
       // Head row: ✨ AI pins this cell as the Markdown AI target; Edit
-      // opens the editor for the cell's own text.
+      // opens the editor for the cell's own text; Delete removes it (same
+      // confirm + undo + scroll-hold behaviour as code cells).
       $(`[data-cell-ai-md="${idx}"]`, cellEl).addEventListener('click', () => pinAiMdTarget(idx));
       const editBtn = $(`[data-md-edit="${idx}"]`, cellEl);
       const editorWrap = $(`[data-md-editor="${idx}"]`, cellEl);
@@ -8060,6 +8062,16 @@ function renderIpynbBody(body) {
           autoGrowCellEditor(ta);
           ta.focus();
         }
+      });
+      $(`[data-cell-del="${idx}"]`, cellEl).addEventListener('click', async () => {
+        if (!window.confirm('Delete this cell?')) return;
+        commitAllNbEdits();
+        pushUndoEntry(nbUndoStack(), deleteUndoEntry({ cell: nb.cells[idx], index: idx }));
+        nb.cells.splice(idx, 1);
+        state.exportSelection = new Set(); // indexes shift — drop the selection
+        captureNbScrollTop();
+        await saveNotebook();
+        renderNotebookBody();
       });
     } else {
       // Code cell: editable source, Run button, outputs area. The head row
