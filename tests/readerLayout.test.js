@@ -1,23 +1,22 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  clampNavWidth, clampAiWidth, clampFilesWidth, splitReadingNotebook, gridTemplate,
-  sanitizeWidths, sanitizePanels, matchPreset, defaultPanels,
+  clampNavWidth, clampRightWidth, splitReadingNotebook, gridTemplate,
+  sanitizeWidths, sanitizePanels, sanitizeRightTab, matchPreset, defaultPanels,
   migrateLayoutModeName,
   clampZoom, zoomStep, zoomFromWheel, zoomFromGesture, zoomPercent,
   fitScale, firstFreeName, PANE_DEFAULTS,
+  sanitizePopoutMode, parsePopoutPane, effectivePanels,
+  clampFloatRect, defaultFloatRect, sanitizeFloating,
 } from '../public/readerLayout.js';
 
-test('clamps: nav 180–480, ai 280–560, files 200–480', () => {
+test('clamps: nav 180–480, right column 280–560', () => {
   assert.equal(clampNavWidth(100), 180);
   assert.equal(clampNavWidth(248), 248);
   assert.equal(clampNavWidth(900), 480);
-  assert.equal(clampAiWidth(100), 280);
-  assert.equal(clampAiWidth(340), 340);
-  assert.equal(clampAiWidth(900), 560);
-  assert.equal(clampFilesWidth(100), 200);
-  assert.equal(clampFilesWidth(260), 260);
-  assert.equal(clampFilesWidth(900), 480);
+  assert.equal(clampRightWidth(100), 280);
+  assert.equal(clampRightWidth(340), 340);
+  assert.equal(clampRightWidth(900), 560);
 });
 
 test('splitReadingNotebook: drag clamps each side to its minimum', () => {
@@ -37,65 +36,58 @@ test('splitReadingNotebook: drag clamps each side to its minimum', () => {
   assert.deepEqual(s, { readingFr: 0.5, notebookFr: 0.5 });
 });
 
-test('gridTemplate: 9 columns, hidden panes and dividers collapse to 0', () => {
+test('gridTemplate: 7 columns, hidden panes and dividers collapse to 0', () => {
   const notetaking = gridTemplate(
-    { nav: false, reading: true, notebook: true, ai: false },
+    { nav: false, reading: true, notebook: true, right: false },
     { ...PANE_DEFAULTS },
   );
-  assert.equal(notetaking, '0px 0px minmax(0, 0.5fr) 7px minmax(0, 0.5fr) 0px 0px 0px 0px');
+  assert.equal(notetaking, '0px 0px minmax(0, 0.5fr) 7px minmax(0, 0.5fr) 0px 0px');
   // Reading: the single reading track takes the full width (1fr — a lone
   // 0.5fr track would only take half the container, see gridTemplate).
   const reading = gridTemplate(
-    { nav: false, reading: true, notebook: false, ai: false },
+    { nav: false, reading: true, notebook: false, right: false },
     { ...PANE_DEFAULTS },
   );
-  assert.equal(reading, '0px 0px minmax(0, 1fr) 0px 0px 0px 0px 0px 0px');
+  assert.equal(reading, '0px 0px minmax(0, 1fr) 0px 0px 0px 0px');
   // Navigation: nav + reading alone also gives reading the full remainder.
   const navigation = gridTemplate(
-    { nav: true, reading: true, notebook: false, ai: false },
+    { nav: true, reading: true, notebook: false, right: false },
     { ...PANE_DEFAULTS },
   );
-  assert.equal(navigation, '248px 7px minmax(0, 1fr) 0px 0px 0px 0px 0px 0px');
+  assert.equal(navigation, '248px 7px minmax(0, 1fr) 0px 0px 0px 0px');
   const ai = gridTemplate(
-    { nav: false, reading: true, notebook: true, ai: true },
-    { nav: 248, readingFr: 0.6, notebookFr: 0.4, ai: 340 },
+    { nav: false, reading: true, notebook: true, right: true },
+    { nav: 248, readingFr: 0.6, notebookFr: 0.4, right: 340 },
   );
-  assert.equal(ai, '0px 0px minmax(0, 0.6fr) 7px minmax(0, 0.4fr) 7px 340px 0px 0px');
+  assert.equal(ai, '0px 0px minmax(0, 0.6fr) 7px minmax(0, 0.4fr) 7px 340px');
   const nav = gridTemplate(
-    { nav: true, reading: true, notebook: false, ai: false },
-    { nav: 200, readingFr: 0.5, notebookFr: 0.5, ai: 340 },
+    { nav: true, reading: true, notebook: false, right: false },
+    { nav: 200, readingFr: 0.5, notebookFr: 0.5, right: 340 },
   );
-  assert.equal(nav, '200px 7px minmax(0, 1fr) 0px 0px 0px 0px 0px 0px');
+  assert.equal(nav, '200px 7px minmax(0, 1fr) 0px 0px 0px 0px');
   // Reading hidden but notebook shown: no divider between nav and notebook.
   const noRead = gridTemplate(
-    { nav: true, reading: false, notebook: true, ai: false },
+    { nav: true, reading: false, notebook: true, right: false },
     { ...PANE_DEFAULTS },
   );
-  assert.equal(noRead, '248px 0px 0px 0px minmax(0, 1fr) 0px 0px 0px 0px');
-  // Files open: the rightmost column, divider after the working pane
-  // (AI off) or after AI (AI on).
-  const filesNoAi = gridTemplate(
-    { nav: false, reading: true, notebook: true, ai: false, files: true },
+  assert.equal(noRead, '248px 0px 0px 0px minmax(0, 1fr) 0px 0px');
+  // Right column with the notebook off: reading takes 1fr, the column
+  // still sits at the right edge (no divider — the notebook is gone).
+  const rightNoNotebook = gridTemplate(
+    { nav: false, reading: true, notebook: false, right: true },
     { ...PANE_DEFAULTS },
   );
-  assert.equal(filesNoAi, '0px 0px minmax(0, 0.5fr) 7px minmax(0, 0.5fr) 0px 0px 7px 260px');
-  const filesAi = gridTemplate(
-    { nav: false, reading: true, notebook: true, ai: true, files: true },
-    { nav: 248, readingFr: 0.6, notebookFr: 0.4, ai: 340, files: 300 },
-  );
-  assert.equal(filesAi, '0px 0px minmax(0, 0.6fr) 7px minmax(0, 0.4fr) 7px 340px 7px 300px');
+  assert.equal(rightNoNotebook, '0px 0px minmax(0, 1fr) 0px 0px 0px 340px');
 });
 
 test('matchPreset: exact matches only, else null', () => {
-  assert.equal(matchPreset({ nav: false, reading: true, notebook: false, ai: false }), 'reading');
-  assert.equal(matchPreset({ nav: true, reading: true, notebook: false, ai: false }), 'navigation');
-  assert.equal(matchPreset({ nav: false, reading: true, notebook: true, ai: false }), 'notetaking');
-  assert.equal(matchPreset({ nav: false, reading: true, notebook: true, ai: true }), 'ai');
-  assert.equal(matchPreset({ nav: true, reading: true, notebook: true, ai: false }), null);
-  // Files open on an otherwise-notetaking layout is custom, not notetaking.
-  assert.equal(matchPreset({ nav: false, reading: true, notebook: true, ai: false, files: true }), null);
+  assert.equal(matchPreset({ nav: false, reading: true, notebook: false, right: false }), 'reading');
+  assert.equal(matchPreset({ nav: true, reading: true, notebook: false, right: false }), 'navigation');
+  assert.equal(matchPreset({ nav: false, reading: true, notebook: true, right: false }), 'notetaking');
+  assert.equal(matchPreset({ nav: false, reading: true, notebook: true, right: true }), 'ai');
+  assert.equal(matchPreset({ nav: true, reading: true, notebook: true, right: false }), null);
   assert.equal(matchPreset(defaultPanels()), 'notetaking');
-  assert.equal(defaultPanels().files, false);
+  assert.equal(defaultPanels().right, false);
 });
 
 test('migrateLayoutModeName: stored focus migrates to notetaking', () => {
@@ -112,18 +104,46 @@ test('migrateLayoutModeName: stored focus migrates to notetaking', () => {
 
 test('sanitizeWidths / sanitizePanels: bad stored values fall back', () => {
   assert.deepEqual(sanitizeWidths(null), PANE_DEFAULTS);
-  assert.deepEqual(sanitizeWidths({ nav: 5, ai: 9999, files: 5, readingFr: 2, notebookFr: 2 }), {
-    nav: 180, ai: 560, files: 200, readingFr: 0.5, notebookFr: 0.5,
+  assert.deepEqual(sanitizeWidths({ nav: 5, right: 9999, readingFr: 2, notebookFr: 2 }), {
+    nav: 180, right: 560, readingFr: 0.5, notebookFr: 0.5,
   });
   assert.deepEqual(sanitizePanels(null), defaultPanels());
   assert.deepEqual(
-    sanitizePanels({ nav: true, reading: true, notebook: false, ai: true, bogus: 1 }),
-    { nav: true, reading: true, notebook: false, ai: true, files: false },
+    sanitizePanels({ nav: true, reading: true, notebook: false, right: true, bogus: 1 }),
+    { nav: true, reading: true, notebook: false, right: true },
+  );
+  assert.deepEqual(
+    sanitizePanels({ nav: false, reading: true, notebook: true, right: false }),
+    { nav: false, reading: true, notebook: true, right: false },
+  );
+});
+
+test('migration: old ai/files layouts fold into the right column', () => {
+  // Widths: the wider of the two old widths, clamped to the column range.
+  assert.equal(sanitizeWidths({ ai: 400, files: 260 }).right, 400);
+  assert.equal(sanitizeWidths({ files: 260 }).right, 280); // 260 < the column minimum
+  assert.equal(sanitizeWidths({ ai: 9999, files: 5 }).right, 560);
+  assert.equal(sanitizeWidths({ ai: 100, files: 100 }).right, 280);
+  // Panels: the column is on when either old pane was on.
+  assert.deepEqual(
+    sanitizePanels({ nav: false, reading: true, notebook: true, ai: true, files: false }),
+    { nav: false, reading: true, notebook: true, right: true },
   );
   assert.deepEqual(
     sanitizePanels({ nav: false, reading: true, notebook: true, ai: false, files: true }),
-    { nav: false, reading: true, notebook: true, ai: false, files: true },
+    { nav: false, reading: true, notebook: true, right: true },
   );
+  assert.deepEqual(
+    sanitizePanels({ nav: false, reading: true, notebook: true, ai: false, files: false }),
+    { nav: false, reading: true, notebook: true, right: false },
+  );
+  // Right tab: a stored rightTab wins; an old layout follows its panels.
+  assert.equal(sanitizeRightTab({ rightTab: 'files' }), 'files');
+  assert.equal(sanitizeRightTab({ rightTab: 'bogus', panels: { ai: true } }), 'ai');
+  assert.equal(sanitizeRightTab({ panels: { ai: true } }), 'ai');
+  assert.equal(sanitizeRightTab({ panels: { files: true } }), 'files');
+  assert.equal(sanitizeRightTab({ panels: {} }), 'ai');
+  assert.equal(sanitizeRightTab(null), 'ai');
 });
 
 test('zoom: steps, wheel, gesture, clamps, percent', () => {
@@ -159,4 +179,117 @@ test('firstFreeName: first free suffix wins', () => {
   assert.equal(firstFreeName(['note.md', 'note-2.md'], 'note', '.md'), 'note-3.md');
   assert.equal(firstFreeName(['scratch.ipynb'], 'scratch', '.ipynb'), 'scratch-2.ipynb');
   assert.equal(firstFreeName([], '  ', '.md'), 'untitled.md');
+});
+
+test('popout mode: sanitize falls back to floating', () => {
+  assert.equal(sanitizePopoutMode('floating'), 'floating');
+  assert.equal(sanitizePopoutMode('window'), 'window');
+  assert.equal(sanitizePopoutMode('ask'), 'ask');
+  assert.equal(sanitizePopoutMode('Window'), 'window');
+  assert.equal(sanitizePopoutMode('bogus'), 'floating');
+  assert.equal(sanitizePopoutMode(null), 'floating');
+  assert.equal(sanitizePopoutMode(undefined), 'floating');
+});
+
+test('parsePopoutPane: only a ?popout=<pane> names a pop-out', () => {
+  assert.equal(parsePopoutPane('#/project/x?popout=notebook'), 'notebook');
+  assert.equal(parsePopoutPane('#/project/x?popout=ai'), 'ai');
+  assert.equal(parsePopoutPane('#/project/x'), null);
+  assert.equal(parsePopoutPane('#/project/x?popout=bogus'), null);
+  assert.equal(parsePopoutPane('#/project/x?popout='), null);
+  assert.equal(parsePopoutPane(''), null);
+  assert.equal(parsePopoutPane(null), null);
+});
+
+test('effectivePanels: floating and window-popped panes leave the grid', () => {
+  const all = { nav: true, reading: true, notebook: true, right: true };
+  assert.deepEqual(effectivePanels(all, {}, {}), all);
+  assert.deepEqual(
+    effectivePanels(all, { notebook: { left: 0, top: 0, width: 300, height: 300 } }, {}),
+    { nav: true, reading: true, notebook: false, right: true },
+  );
+  // A window-popped AI tab leaves a placeholder body in the right
+  // column, so the track stays (the Files tab is still there).
+  assert.deepEqual(
+    effectivePanels(all, {}, { ai: {} }),
+    { nav: true, reading: true, notebook: true, right: true },
+  );
+  // One floating tab leaves the track (the other tab stays docked);
+  // both floating collapses it.
+  assert.deepEqual(
+    effectivePanels(all, { ai: { left: 0, top: 0, width: 340, height: 400 } }, {}),
+    { nav: true, reading: true, notebook: true, right: true },
+  );
+  assert.deepEqual(
+    effectivePanels(all, {
+      ai: { left: 0, top: 0, width: 340, height: 400 },
+      files: { left: 0, top: 0, width: 260, height: 400 },
+    }, {}),
+    { nav: true, reading: true, notebook: true, right: false },
+  );
+  // The toggles still see the pane as on — only the grid loses it.
+  assert.deepEqual(
+    effectivePanels(null, { nav: { left: 0, top: 0, width: 200, height: 200 } }, {}),
+    { nav: false, reading: true, notebook: true, right: false },
+  );
+});
+
+test('clampFloatRect: inside the viewport, minimums honoured, bar grabbable', () => {
+  const vp = { width: 1600, height: 950 };
+  assert.deepEqual(
+    clampFloatRect({ left: 100, top: 80, width: 500, height: 400 }, vp, 300, 160),
+    { left: 100, top: 80, width: 500, height: 400 },
+  );
+  // Too small → floored at the minimums.
+  assert.deepEqual(
+    clampFloatRect({ left: 100, top: 80, width: 50, height: 40 }, vp, 300, 160),
+    { left: 100, top: 80, width: 300, height: 160 },
+  );
+  // Too big → capped at the viewport.
+  assert.deepEqual(
+    clampFloatRect({ left: 0, top: 0, width: 3000, height: 2000 }, vp, 300, 160),
+    { left: 0, top: 0, width: 1600, height: 950 },
+  );
+  // Off the right / bottom edge → pulled back so 120px of width and the
+  // 40px bar stay on screen.
+  assert.deepEqual(
+    clampFloatRect({ left: 2000, top: 1200, width: 500, height: 400 }, vp, 300, 160),
+    { left: 1480, top: 910, width: 500, height: 400 },
+  );
+  // Off the left edge → at most width-120 may hang off.
+  assert.deepEqual(
+    clampFloatRect({ left: -900, top: 80, width: 500, height: 400 }, vp, 300, 160),
+    { left: -380, top: 80, width: 500, height: 400 },
+  );
+  // Negative top → clamped to 0.
+  assert.deepEqual(
+    clampFloatRect({ left: 100, top: -50, width: 500, height: 400 }, vp, 300, 160),
+    { left: 100, top: 0, width: 500, height: 400 },
+  );
+});
+
+test('defaultFloatRect: a pane floats where it sits', () => {
+  const vp = { width: 1600, height: 950 };
+  assert.deepEqual(
+    defaultFloatRect({ left: 800, top: 60, width: 600, height: 700 }, vp, 300, 160),
+    { left: 800, top: 60, width: 600, height: 700 },
+  );
+});
+
+test('sanitizeFloating: bad entries dropped, sizes floored', () => {
+  assert.deepEqual(sanitizeFloating(null), {});
+  assert.deepEqual(sanitizeFloating({ bogus: { left: 0, top: 0, width: 1, height: 1 } }), {});
+  assert.deepEqual(
+    sanitizeFloating({
+      notebook: { left: 10, top: 20, width: 50, height: 40 },
+      ai: { left: 0, top: 0, width: 'x', height: 300 },
+      files: { left: 0, top: 0, width: 50, height: 40 },
+      nav: { left: 5, top: 5, width: 200, height: 300 },
+    }),
+    {
+      notebook: { left: 10, top: 20, width: 300, height: 160 },
+      files: { left: 0, top: 0, width: 200, height: 160 },
+      nav: { left: 5, top: 5, width: 200, height: 300 },
+    },
+  );
 });

@@ -33,11 +33,14 @@
 */
 import * as pdfjsLib from './vendor/pdfjs/pdf.mjs';
 import {
-  clampNavWidth, clampAiWidth, clampFilesWidth, splitReadingNotebook, gridTemplate,
-  sanitizeWidths, sanitizePanels, matchPreset, defaultPanels,
+  clampNavWidth, clampRightWidth, splitReadingNotebook, gridTemplate,
+  sanitizeWidths, sanitizePanels, sanitizeRightTab, matchPreset, defaultPanels,
   migrateLayoutModeName, LAYOUT_PRESET_NAMES,
   clampZoom, zoomStep, zoomFromWheel, zoomFromGesture, zoomPercent,
   fitScale, firstFreeName, PANE_DEFAULTS, LAYOUT_PRESETS,
+  PANEL_TITLES, POPOUT_PANES, PANE_GRID_COLUMN, FLOAT_PANE_MIN, FLOAT_MIN_HEIGHT,
+  sanitizePopoutMode, parsePopoutPane, effectivePanels,
+  clampFloatRect, defaultFloatRect, sanitizeFloating,
 } from './readerLayout.js';
 import { MD_QUICK_ACTIONS, mdQuickSnippet } from './mdQuickActions.js';
 import {
@@ -274,16 +277,33 @@ const state = {
   pdfDoc: null,
   pdfPages: [],         // [{num, top}] measured offsets in the pdf container
   pdfContainer: null,
-  // Reader layout (AV-style, 2026-11-11): four panes — chapters nav,
-  // reading, working (notebook), AI — in a 7-column grid with draggable
-  // dividers between them. `panels` is which panes are visible; `layoutMode`
-  // is the matching preset name ('reading' | 'navigation' | 'notetaking' | 'ai') or 'custom'
+  // Reader layout (AV-style, 2026-11-11): four grid panes — chapters nav,
+  // reading, working (notebook), right column — in a 7-column grid with
+  // draggable dividers between them. `panels` is which grid panes are
+  // visible; `rightTab` is which tab the right column shows ('ai' |
+  // 'files', default 'ai'). `layoutMode` is the matching preset name
+  // ('reading' | 'navigation' | 'notetaking' | 'ai') or 'custom'
   // when the Panels checklist diverges from every preset. Widths persist
   // per project in localStorage (see loadReaderLayout / saveReaderLayout);
   // the reading/notebook split is fractions of their combined width.
   layoutMode: 'notetaking',
-  panels: { nav: false, reading: true, notebook: true, ai: false, files: false },
+  panels: { nav: false, reading: true, notebook: true, right: false },
+  rightTab: 'ai',
   widths: { ...PANE_DEFAULTS },
+  // Pop-out panes (v1.4): every pane has a ⧉ button. popoutMode is the
+  // remembered form — 'floating' (in-app floating window, default),
+  // 'window' (a separate browser window), 'ask' (the ⧉ button asks each
+  // time) — global, localStorage `nm-popout-mode-v1`. `floating` is
+  // pane → {left, top, width, height} while floating in-app, persisted
+  // per project with the layout; `windowPopouts` is pane → Window while
+  // open in a separate browser window. `popoutPane` is set only in a
+  // window opened by the ?popout= route — that window shows one pane.
+  popoutMode: 'floating',
+  floating: {},
+  windowPopouts: {},
+  popoutPane: null,
+  floatZ: 100, // z-index counter: the frontmost floating pane wins
+  windowPopoutTimer: null, // poller for popups closed by hand
   // Zoom is a multiplier on the width-fitting PDF scale (1 = fit width),
   // per source, per session (not persisted). 'slides' is the Google Slides
   // iframe zoom (a visual scale — see applySlidesZoom).
@@ -448,7 +468,8 @@ function resetReaderState() {
   state.suppressSpyPage = null;
   state.suppressSpyTop = null;
   state.layoutMode = 'notetaking';
-  state.panels = { nav: false, reading: true, notebook: true, ai: false };
+  state.panels = { nav: false, reading: true, notebook: true, right: false };
+  state.rightTab = 'ai';
   state.widths = { ...PANE_DEFAULTS };
   state.zoom = { pdf: 1, deck: 1, slides: 1 };
   state.annotations = [];
@@ -498,7 +519,18 @@ function resetReaderState() {
   state.exportSelection = new Set();
   state.exportSelectionFor = null;
   if (state.saveTimer) { clearTimeout(state.saveTimer); state.saveTimer = null; }
+  // Pop-out state belongs to the project being left: close its separate
+  // windows (best effort — a window the user already closed is gone),
+  // drop its floating geometry, and forget this window's pop-out role.
+  stopWindowPopoutWatch();
+  for (const pane of Object.keys(state.windowPopouts || {})) {
+    try { state.windowPopouts[pane]?.close(); } catch { /* already gone */ }
+  }
+  state.windowPopouts = {};
+  state.floating = {};
+  state.popoutPane = null;
   document.body.classList.remove('reader-open'); // edge-to-edge only while a reader is open
+  document.body.classList.remove('popout-window');
 }
 
 /* ---------------- routing ---------------- */
@@ -2357,8 +2389,29 @@ function renderReaderShell() {
        </select>`
     : '';
   loadReaderLayout(); // per-project persisted panels + widths, else Notetaking
+  loadPopoutMode(); // global pop-out preference (floating / window / ask)
+  // Pop-out route (?popout=<pane>): this window shows ONLY that pane.
+  // The panels are overridden after the layout load, and nothing here is
+  // ever saved back (see saveReaderLayout). The project and the active
+  // notebook/video restore exactly as usual, from the same localStorage.
+  const popoutPane = parsePopoutPane(location.hash);
+  state.popoutPane = popoutPane;
+  if (popoutPane) {
+    // A pop-out of ai/files shows that tab full-window (the right
+    // column on, on that tab); any other pane shows alone.
+    state.panels = { nav: false, reading: false, notebook: false, right: false };
+    if (popoutPane === 'ai' || popoutPane === 'files') {
+      state.panels.right = true;
+      state.rightTab = popoutPane;
+    } else {
+      state.panels[popoutPane] = true;
+    }
+    document.body.classList.add('popout-window');
+    document.title = `${PANEL_TITLES[popoutPane]} — ${p.title || 'Untitled'}`;
+  }
   document.body.classList.add('reader-open'); // edge-to-edge: no app header, no view padding
   view.innerHTML = `
+    ${popoutPane ? `<div class="popout-banner" id="popout-banner"><span>${esc(PANEL_TITLES[popoutPane])} — opened in a separate window</span><span class="spacer"></span><button type="button" id="popout-close">Close window</button></div>` : ''}
     <div class="reader" id="reader">
       <header class="topbar">
         <a class="back-link" href="#/">‹ Shelf</a>
@@ -2371,10 +2424,10 @@ function renderReaderShell() {
         <span class="topbar-split">
           <button type="button" id="screenshot-top" title="Drag to select a region of the page to capture">Screenshot</button><button type="button" id="screenshot-top-chevron" class="topbar-chevron" title="Choose an image file from disk" aria-label="Screenshot options">▾</button>
         </span>
-        <button type="button" id="ai-toggle-top" class="${state.panels.ai ? 'active' : ''}"
+        <button type="button" id="ai-toggle-top" class="${state.panels.right && state.rightTab === 'ai' ? 'active' : ''}"
                 title="Ask the AI — opens the AI panel">✨ Ask AI</button>
         <button type="button" id="admin-top" title="Admin — AI call log, data export/import, sync">Admin</button>
-        <button type="button" id="files-toggle" aria-pressed="${state.panels.files ? 'true' : 'false'}"
+        <button type="button" id="files-toggle" aria-pressed="${state.panels.right && state.rightTab === 'files' ? 'true' : 'false'}"
                 title="Show or hide the files panel">Files</button>
         <button type="button" id="theme-toggle-top" class="theme-toggle"
                 title="Switch to dark theme" aria-label="Switch to dark theme">🌙</button>
@@ -2384,10 +2437,18 @@ function renderReaderShell() {
       <section class="reading-pane" id="reading-pane" aria-label="Reading pane"></section>
       <div class="reader-divider" id="divider-reading" data-divider="reading" title="Drag to resize the reading and working panes" aria-hidden="true"></div>
       <aside class="notebook-pane" id="notebook-pane" aria-label="Notebook"></aside>
-      <div class="reader-divider" id="divider-ai" data-divider="ai" title="Drag to resize the AI panel" aria-hidden="true"></div>
-      <aside class="ai-column" id="ai-column" aria-label="AI panel"></aside>
-      <div class="reader-divider" id="divider-files" data-divider="files" title="Drag to resize the files panel" aria-hidden="true"></div>
-      <aside class="files-aside" id="files-aside" aria-label="Files panel"></aside>
+      <div class="reader-divider" id="divider-right" data-divider="right" title="Drag to resize the right column" aria-hidden="true"></div>
+      <aside class="right-column" id="right-column" aria-label="Right column">
+        <div class="right-tabs" role="tablist" aria-label="Right column">
+          <button type="button" class="right-tab" data-right-tab="files" role="tab">Files</button>
+          <button type="button" class="right-tab" data-right-tab="ai" role="tab">Ask AI</button>
+        </div>
+        <div class="right-body" id="right-body">
+          <aside class="ai-column" id="ai-column" aria-label="AI panel"></aside>
+          <aside class="files-aside" id="files-aside" aria-label="Files panel"></aside>
+          <div class="right-placeholder popout-placeholder" id="right-placeholder" style="display: none"></div>
+        </div>
+      </aside>
     </div>`;
 
   const switcherEl = $('#source-switcher', view);
@@ -2415,17 +2476,31 @@ function renderReaderShell() {
     updatePanels({ ...state.panels, nav: !state.panels.nav });
   });
   $('#files-toggle', view).addEventListener('click', () => {
-    updatePanels({ ...state.panels, files: !state.panels.files });
+    toggleFilesPanel();
+  });
+  $$('.right-tab', view).forEach((btn) => {
+    btn.addEventListener('click', () => setRightTab(btn.dataset.rightTab));
   });
   bindDivider($('#divider-nav', view), 'nav');
   bindDivider($('#divider-reading', view), 'reading');
-  bindDivider($('#divider-ai', view), 'ai');
-  bindDivider($('#divider-files', view), 'files');
+  bindDivider($('#divider-right', view), 'right');
+  // Pop-out buttons (⧉, one per pane header) and Bring-back buttons are
+  // re-created by every pane render, so one delegated listener on the
+  // reader shell outlives them all.
+  $('#reader', view).addEventListener('click', (e) => {
+    const popBtn = e.target.closest('[data-popout]');
+    if (popBtn) { onPopoutButton(popBtn.dataset.popout, popBtn); return; }
+    const backBtn = e.target.closest('[data-bring-back]');
+    if (backBtn) bringBackWindowPopout(backBtn.dataset.bringBack);
+  });
+  const popoutClose = $('#popout-close', view);
+  if (popoutClose) popoutClose.addEventListener('click', () => window.close());
 
   renderFilesPanel();
   renderNotebookPane();
   renderAiColumn();
   applyReaderLayout({ save: false });
+  restoreFloatingPanes();
 }
 
 /* ---------------- reader layout: persistence ---------------- */
@@ -2434,9 +2509,32 @@ function renderReaderShell() {
 // like the AV's av-ai-model-v1.
 const AI_MODEL_KEY = 'nm-ai-model-v1';
 
-// One localStorage entry per project: {panels, widths, layoutMode}.
+// Pop-out mode is global too (not per project): 'floating' = in-app
+// floating window (default), 'window' = a separate browser window,
+// 'ask' = the ⧉ button asks each time.
+const POPOUT_MODE_KEY = 'nm-popout-mode-v1';
+
+function loadPopoutMode() {
+  try {
+    state.popoutMode = sanitizePopoutMode(window.localStorage.getItem(POPOUT_MODE_KEY));
+  } catch {
+    state.popoutMode = 'floating';
+  }
+}
+
+function setPopoutMode(mode) {
+  state.popoutMode = sanitizePopoutMode(mode);
+  try {
+    window.localStorage.setItem(POPOUT_MODE_KEY, state.popoutMode);
+  } catch { /* Storage unavailable — the choice just does not persist. */ }
+}
+
+// One localStorage entry per project: {panels, widths, layoutMode, rightTab}.
 // Same spirit as the AV's av-dock-v1 key. A missing/corrupt entry means
-// the Notetaking default; widths/panels are sanitized on load.
+// the Notetaking default; widths/panels are sanitized on load. Old
+// entries (separate ai/files panels + widths) migrate in sanitizePanels
+// / sanitizeWidths / sanitizeRightTab — the column is on when either
+// old pane was, its width is the wider of the two.
 function readerLayoutKey() {
   return `nm-reader-layout:${state.project?.slug || 'default'}`;
 }
@@ -2447,6 +2545,8 @@ function loadReaderLayout() {
     if (!raw || typeof raw !== 'object') return;
     state.panels = sanitizePanels(raw.panels);
     state.widths = sanitizeWidths(raw.widths);
+    state.rightTab = sanitizeRightTab(raw);
+    state.floating = sanitizeFloating(raw.floating);
     // The mode is re-derived from the panels, so a stored 'focus' (the
     // pre-rename name for Notetaking) migrates by itself; the stored name
     // is still passed through the one-time alias as a fallback.
@@ -2458,11 +2558,16 @@ function loadReaderLayout() {
 }
 
 function saveReaderLayout() {
+  // A pop-out window must never write the layout: it only shows one pane,
+  // and saving that would clobber the main window's layout.
+  if (state.popoutPane) return;
   try {
     window.localStorage.setItem(readerLayoutKey(), JSON.stringify({
       panels: state.panels,
       widths: state.widths,
       layoutMode: state.layoutMode,
+      rightTab: state.rightTab,
+      floating: state.floating,
     }));
   } catch {
     // Storage unavailable — the layout simply does not persist.
@@ -2732,29 +2837,33 @@ async function openReaderSource(sourceId) {
 function applyReaderLayout({ save = true } = {}) {
   const reader = $('#reader', view);
   if (!reader) return;
-  reader.style.gridTemplateColumns = gridTemplate(state.panels, state.widths);
+  // A floating pane or one in a separate window occupies no grid track,
+  // though it is still "on" — its toggle and checklist stay checked.
+  const eff = effectivePanels(state.panels, state.floating, state.windowPopouts);
+  reader.style.gridTemplateColumns = gridTemplate(eff, state.widths);
   const show = (sel, visible) => {
     const el = $(sel, view);
     if (el) el.style.display = visible ? '' : 'none';
   };
-  show('#chapter-panel', state.panels.nav);
-  show('#reading-pane', state.panels.reading);
+  // A pane open in a separate window hides here (its content lives
+  // there); a floating pane stays displayed — it is fixed, not gridded.
+  show('#chapter-panel', state.panels.nav && !state.windowPopouts.nav);
+  show('#reading-pane', state.panels.reading && !state.windowPopouts.reading);
   const notebookWasHidden = $('#notebook-pane', view)?.style.display === 'none';
-  show('#notebook-pane', state.panels.notebook);
-  show('#ai-column', state.panels.ai);
-  show('#files-aside', state.panels.files);
-  // The Files panel's grid placement must not depend on the stylesheet:
-  // a browser holding a cached pre-e6d2f04 styles.css has no
-  // `.reader .files-aside { grid-column: 9 }` rule, so the aside
+  show('#notebook-pane', state.panels.notebook && !state.windowPopouts.notebook);
+  renderRightColumn();
+  // The right column's grid placement must not depend on the stylesheet:
+  // a browser holding a cached pre-restructure styles.css has no
+  // `.reader .right-column { grid-column: 7 }` rule, so the column
   // auto-placed into the 0px nav track — the toggle flipped state
-  // (aria-pressed, 260px track) but the panel stayed invisible and
-  // the file list with it. Inline placement keeps it in column 9
-  // whatever CSS is cached; the other panes keep their stylesheet
-  // rules, which predate the 9-column grid.
-  const filesAside = $('#files-aside', view);
-  if (filesAside) { filesAside.style.gridColumn = '9'; filesAside.style.gridRow = '2'; }
-  const filesDivider = document.getElementById('divider-files');
-  if (filesDivider) { filesDivider.style.gridColumn = '8'; filesDivider.style.gridRow = '2'; }
+  // (aria-pressed, 340px track) but the column stayed invisible and the
+  // tabs with it. Inline placement keeps it in column 7 whatever CSS is
+  // cached; the other panes keep their stylesheet rules, which predate
+  // the 7-column grid.
+  const rightCol = $('#right-column', view);
+  if (rightCol) { rightCol.style.gridColumn = '7'; rightCol.style.gridRow = '2'; }
+  const rightDivider = document.getElementById('divider-right');
+  if (rightDivider) { rightDivider.style.gridColumn = '6'; rightDivider.style.gridRow = '2'; }
   // Cell editors measure 0 while hidden; re-fit them the moment the
   // working pane comes back into view (preset / panel toggle).
   if (state.panels.notebook && notebookWasHidden) {
@@ -2764,22 +2873,21 @@ function applyReaderLayout({ save = true } = {}) {
     restorePendingNbPosition();
   }
   const dividerVisible = {
-    'divider-nav': state.panels.nav && state.panels.reading,
-    'divider-reading': state.panels.reading && state.panels.notebook,
-    'divider-ai': state.panels.notebook && state.panels.ai,
-    // Files sits after AI (or after the working pane when AI is hidden).
-    'divider-files': state.panels.files && (state.panels.ai || state.panels.notebook),
+    'divider-nav': eff.nav && eff.reading,
+    'divider-reading': eff.reading && eff.notebook,
+    'divider-right': eff.right && (eff.notebook || eff.reading),
   };
   Object.entries(dividerVisible).forEach(([id, visible]) => {
     const el = document.getElementById(id);
     if (el) el.style.display = visible ? '' : 'none';
   });
+  renderWindowPopoutPlaceholders();
   const chBtn = $('#chapter-toggle', view);
   if (chBtn) chBtn.setAttribute('aria-pressed', state.panels.nav ? 'true' : 'false');
   const filesBtn = $('#files-toggle', view);
-  if (filesBtn) filesBtn.setAttribute('aria-pressed', state.panels.files ? 'true' : 'false');
+  if (filesBtn) filesBtn.setAttribute('aria-pressed', state.panels.right && state.rightTab === 'files' ? 'true' : 'false');
   const aiTop = $('#ai-toggle-top', view);
-  if (aiTop) aiTop.classList.toggle('active', state.panels.ai);
+  if (aiTop) aiTop.classList.toggle('active', state.panels.right && state.rightTab === 'ai');
   if (state.pdfDoc) measurePdfPages();
   if (state.deckDoc) measureDeckPages();
   renderAiColumn();
@@ -2788,12 +2896,54 @@ function applyReaderLayout({ save = true } = {}) {
   if (save) saveReaderLayout();
 }
 
+/* The right column (LeetCode-style): one tabbed column hosting Files
+   and Ask AI. The tab bar switches the body; a tab whose pane left the
+   column shows its placeholder instead — a window-popped tab shows
+   "Opened in a new window" + Bring back, a floating tab falls back to
+   the other tab (float/dock switch the tab explicitly, so this is only
+   a safety net for restored state). Hidden entirely when the column is
+   off or both tabs floated out. */
+function renderRightColumn() {
+  const col = $('#right-column', view);
+  if (!col) return;
+  const eff = effectivePanels(state.panels, state.floating, state.windowPopouts);
+  col.style.display = eff.right ? '' : 'none';
+  if (!eff.right) return;
+  let tab = state.rightTab;
+  if (tab === 'ai' && state.floating.ai && !state.floating.files) tab = 'files';
+  if (tab === 'files' && state.floating.files && !state.floating.ai) tab = 'ai';
+  state.rightTab = tab;
+  $$('.right-tab', col).forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.rightTab === tab);
+  });
+  const aiBody = $('#ai-column', view);
+  const filesBody = $('#files-aside', view);
+  const ph = $('#right-placeholder', view);
+  const showBody = (el, visible) => { if (el) el.style.display = visible ? '' : 'none'; };
+  // A floating pane stays displayed (it is fixed, not gridded) whatever
+  // tab is active; a docked pane shows only on its own tab; a
+  // window-popped pane hides here (its content lives in the popup).
+  showBody(aiBody, !!state.floating.ai || (tab === 'ai' && !state.windowPopouts.ai));
+  showBody(filesBody, !!state.floating.files || (tab === 'files' && !state.windowPopouts.files));
+  if (ph) {
+    const popped = tab === 'ai' ? state.windowPopouts.ai : state.windowPopouts.files;
+    if (popped) {
+      ph.innerHTML = `<p>Opened in a new window</p><button type="button" data-bring-back="${tab}">Bring back</button>`;
+      ph.style.display = '';
+    } else {
+      ph.style.display = 'none';
+    }
+  }
+}
+
 /* Apply a preset's panels (Reading / Navigation / Notetaking / AI). The mode only
    changes which panes are visible — the chapter, page, active tabs and
    selection survive. */
 function applyLayoutPreset(name) {
   if (!LAYOUT_PRESETS[name]) return;
+  syncPopoutsWithPanels({ ...LAYOUT_PRESETS[name] });
   state.panels = { ...LAYOUT_PRESETS[name] };
+  if (name === 'ai') state.rightTab = 'ai';
   state.layoutMode = name;
   applyReaderLayout();
 }
@@ -2801,19 +2951,411 @@ function applyLayoutPreset(name) {
 /* Set panels directly (checklist, Chapters button, Ask AI toggle). The
    mode label follows: the matching preset name, or 'custom'. */
 function updatePanels(next) {
+  syncPopoutsWithPanels(next);
   state.panels = { ...next };
   state.layoutMode = matchPreset(state.panels) || 'custom';
   applyReaderLayout();
 }
 
-/* The ✨ Ask AI toggle and the AI column's × are the same action: show
-   the AI panel (with the working pane, like the AI preset) or hide it. */
-function toggleAiPanel() {
-  if (state.panels.ai) {
-    updatePanels({ ...state.panels, ai: false });
-  } else {
-    updatePanels({ ...state.panels, notebook: true, ai: true });
+/* A pane being turned off cannot stay popped out: a floating pane docks
+   back first (then hides), a separate window closes (then its
+   placeholder goes away with it). Panes staying on are untouched. The
+   ai/files tabs live in the right column, so they are on while it is. */
+function syncPopoutsWithPanels(next) {
+  for (const pane of POPOUT_PANES) {
+    const on = pane === 'ai' || pane === 'files' ? !!next.right : !!next[pane];
+    if (on) continue;
+    if (state.floating[pane]) dockPane(pane, { save: false });
+    if (state.windowPopouts[pane]) bringBackWindowPopout(pane, { save: false });
   }
+}
+
+/* ---------------- pop-out panes (v1.4) ---------------- */
+
+// The ⧉ button in a pane header. Hidden in a pop-out window (CSS +
+// the onPopoutButton guard) — no pop-out from a pop-out.
+function popoutButtonHtml(pane) {
+  return `<button type="button" class="popout-btn" data-popout="${pane}" title="Pop out this panel">⧉</button>`;
+}
+
+function makePopoutButton(pane) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'popout-btn';
+  btn.dataset.popout = pane;
+  btn.textContent = '⧉';
+  btn.title = 'Pop out this panel';
+  return btn;
+}
+
+const PANE_SELECTORS = {
+  nav: '#chapter-panel',
+  reading: '#reading-pane',
+  notebook: '#notebook-pane',
+  ai: '#ai-column',
+  files: '#files-aside',
+};
+
+function paneElement(pane) {
+  return $(PANE_SELECTORS[pane], view);
+}
+
+function viewportSize() {
+  return { width: window.innerWidth, height: window.innerHeight };
+}
+
+/* The ⧉ click: a floating pane docks back, a window-popped pane comes
+   back, otherwise the remembered mode pops it out (or asks). */
+function onPopoutButton(pane, anchorBtn) {
+  if (state.popoutPane || !POPOUT_PANES.includes(pane)) return;
+  if (state.floating[pane]) { dockPane(pane); return; }
+  if (state.windowPopouts[pane]) { bringBackWindowPopout(pane); return; }
+  if (state.popoutMode === 'window') { openWindowPopout(pane); return; }
+  if (state.popoutMode === 'ask') { openPopoutChoiceMenu(pane, anchorBtn); return; }
+  floatPane(pane);
+}
+
+function openPopoutChoiceMenu(pane, anchorBtn) {
+  const el = document.createElement('div');
+  el.className = 'floating-menu popout-menu';
+  el.setAttribute('role', 'menu');
+  el.innerHTML = `
+    <button type="button" data-popout-choice="floating">Floating window</button>
+    <button type="button" data-popout-choice="window">New browser window</button>`;
+  el.querySelector('[data-popout-choice="floating"]').addEventListener('click', () => {
+    closeFloatingMenu(); floatPane(pane);
+  });
+  el.querySelector('[data-popout-choice="window"]').addEventListener('click', () => {
+    closeFloatingMenu(); openWindowPopout(pane);
+  });
+  showFloatingMenu(anchorBtn, el);
+}
+
+/* ---------------- in-app floating windows ---------------- */
+
+/* A logical pane is "on" while its grid track is: nav / reading /
+   notebook have their own panels flag; ai and files live in the right
+   column, so they are on while it is. */
+function isPaneOn(pane) {
+  if (pane === 'ai' || pane === 'files') return !!state.panels.right;
+  return !!state.panels[pane];
+}
+
+/* Pop a pane out as a floating window: the grid treats it as closed and
+   the pane element itself goes position:fixed at its current rect (or
+   its stored one) — the node never moves, so iframes keep playing,
+   editors keep their text, and scroll positions survive. A tab that
+   floats out leaves the column: the column shows the other tab. */
+function floatPane(pane, storedRect) {
+  const el = paneElement(pane);
+  if (!el || !isPaneOn(pane) || state.floating[pane]) return;
+  const rect = storedRect || defaultFloatRect(
+    el.getBoundingClientRect(), viewportSize(), FLOAT_PANE_MIN[pane], FLOAT_MIN_HEIGHT,
+  );
+  state.floating[pane] = clampFloatRect(rect, viewportSize(), FLOAT_PANE_MIN[pane], FLOAT_MIN_HEIGHT);
+  if (pane === 'ai' && state.rightTab === 'ai') state.rightTab = 'files';
+  if (pane === 'files' && state.rightTab === 'files') state.rightTab = 'ai';
+  applyFloatToPane(pane);
+  applyReaderLayout();
+  refitPaneContent(pane);
+  saveReaderLayout();
+}
+
+function applyFloatToPane(pane) {
+  const el = paneElement(pane);
+  const rect = state.floating[pane];
+  if (!el || !rect) return;
+  el.classList.add('pane-floating');
+  state.floatZ += 1;
+  el.style.position = 'fixed';
+  el.style.left = `${rect.left}px`;
+  el.style.top = `${rect.top}px`;
+  el.style.width = `${rect.width}px`;
+  el.style.height = `${rect.height}px`;
+  el.style.zIndex = String(state.floatZ);
+  syncFloatChrome(pane);
+}
+
+function removeFloatFromPane(pane) {
+  const el = paneElement(pane);
+  if (!el) return;
+  el.classList.remove('pane-floating');
+  el.style.position = '';
+  el.style.left = '';
+  el.style.top = '';
+  el.style.width = '';
+  el.style.height = '';
+  el.style.zIndex = '';
+  el.querySelector('.popout-float-bar')?.remove();
+  el.querySelector('.popout-resize')?.remove();
+}
+
+/* (Re-)attach the float title bar + resize handle. Pane renders rebuild
+   innerHTML, which wipes these children — every pane render ends by
+   calling this for its pane, so a floating pane never loses its chrome. */
+function syncFloatChrome(pane) {
+  const el = paneElement(pane);
+  if (!el || !state.floating[pane]) return;
+  if (!el.querySelector('.popout-float-bar')) {
+    const bar = document.createElement('div');
+    bar.className = 'popout-float-bar';
+    bar.innerHTML = `<span class="popout-float-title">${esc(PANEL_TITLES[pane])}</span>
+      <button type="button" class="popout-dock-btn" title="Dock back into the layout">Dock</button>`;
+    bar.querySelector('.popout-dock-btn').addEventListener('click', (e) => {
+      e.stopPropagation(); dockPane(pane);
+    });
+    bar.addEventListener('pointerdown', (e) => {
+      if (e.target.closest('button')) return;
+      startFloatDrag(pane, e);
+    });
+    el.prepend(bar);
+  }
+  if (!el.querySelector('.popout-resize')) {
+    const grip = document.createElement('div');
+    grip.className = 'popout-resize';
+    grip.title = 'Drag to resize';
+    grip.addEventListener('pointerdown', (e) => startFloatResize(pane, e));
+    el.appendChild(grip);
+  }
+}
+
+function applyFloatPosition(pane) {
+  const el = paneElement(pane);
+  const rect = state.floating[pane];
+  if (!el || !rect) return;
+  el.style.left = `${rect.left}px`;
+  el.style.top = `${rect.top}px`;
+  el.style.width = `${rect.width}px`;
+  el.style.height = `${rect.height}px`;
+}
+
+function bringFloatToFront(pane) {
+  const el = paneElement(pane);
+  if (!el) return;
+  // Renormalize before the counter can overtake the body-level overlays
+  // (menus/modals live at z-index 2000): reassign the floating panes
+  // 100, 101, ... in DOM order and restart the counter.
+  if (state.floatZ >= 1000) {
+    const floating = Object.keys(state.floating);
+    floating.forEach((p, i) => {
+      const fel = paneElement(p);
+      if (fel) fel.style.zIndex = String(100 + i);
+    });
+    state.floatZ = 100 + floating.length;
+  }
+  state.floatZ += 1;
+  el.style.zIndex = String(state.floatZ);
+}
+
+/* Drag a floating pane by its title bar (pointer events, document-level
+   like bindDivider). The pane stays grabbable: clampFloatRect keeps the
+   bar on screen. */
+function startFloatDrag(pane, e) {
+  const el = paneElement(pane);
+  const rect = state.floating[pane];
+  if (!el || !rect) return;
+  e.preventDefault();
+  bringFloatToFront(pane);
+  const startX = e.clientX;
+  const startY = e.clientY;
+  const start = { ...rect };
+  const bar = el.querySelector('.popout-float-bar');
+  bar?.classList.add('dragging');
+  const move = (ev) => {
+    state.floating[pane] = clampFloatRect(
+      { ...start, left: start.left + (ev.clientX - startX), top: start.top + (ev.clientY - startY) },
+      viewportSize(), FLOAT_PANE_MIN[pane], FLOAT_MIN_HEIGHT,
+    );
+    applyFloatPosition(pane);
+  };
+  const up = () => {
+    bar?.classList.remove('dragging');
+    document.removeEventListener('pointermove', move);
+    document.removeEventListener('pointerup', up);
+    saveReaderLayout();
+  };
+  document.addEventListener('pointermove', move);
+  document.addEventListener('pointerup', up);
+}
+
+/* Resize a floating pane by its corner handle. Content refits on
+   release (PDF pages, cell editors). */
+function startFloatResize(pane, e) {
+  const el = paneElement(pane);
+  const rect = state.floating[pane];
+  if (!el || !rect) return;
+  e.preventDefault();
+  e.stopPropagation();
+  bringFloatToFront(pane);
+  const startX = e.clientX;
+  const startY = e.clientY;
+  const start = { ...rect };
+  const move = (ev) => {
+    state.floating[pane] = clampFloatRect(
+      { ...start, width: start.width + (ev.clientX - startX), height: start.height + (ev.clientY - startY) },
+      viewportSize(), FLOAT_PANE_MIN[pane], FLOAT_MIN_HEIGHT,
+    );
+    applyFloatPosition(pane);
+  };
+  const up = () => {
+    document.removeEventListener('pointermove', move);
+    document.removeEventListener('pointerup', up);
+    refitPaneContent(pane);
+    saveReaderLayout();
+  };
+  document.addEventListener('pointermove', move);
+  document.addEventListener('pointerup', up);
+}
+
+function dockPane(pane, { save = true } = {}) {
+  if (!state.floating[pane]) return;
+  delete state.floating[pane];
+  removeFloatFromPane(pane);
+  // A docked tab takes the column back.
+  if (pane === 'ai' || pane === 'files') state.rightTab = pane;
+  applyReaderLayout({ save });
+  refitPaneContent(pane);
+  if (save) saveReaderLayout();
+}
+
+/* Re-float every pane stored as floating for this project (after the
+   shell renders). No stored geometry → the pane floats where it sits. */
+function restoreFloatingPanes() {
+  if (state.popoutPane) return;
+  for (const pane of POPOUT_PANES) {
+    if (state.floating[pane] && isPaneOn(pane)) {
+      const rect = state.floating[pane];
+      delete state.floating[pane]; // floatPane re-clamps + re-stores it
+      floatPane(pane, rect);
+    }
+  }
+}
+
+/* A pane's content measures itself against its box: after a float, dock
+   or resize, re-fit what lives inside it. applyReaderLayout already
+   refits the PDF/deck containers; the notebook's cell editors only
+   re-fit when the pane reappears, so dock/float/resize refits them here. */
+function refitPaneContent(pane) {
+  if (pane === 'notebook') fitCellEditors();
+  if (pane === 'reading') {
+    if (state.pdfDoc) measurePdfPages();
+    if (state.deckDoc) measureDeckPages();
+    if (state.pdfContainer) scheduleRefit(state.pdfContainer, 0);
+    if (state.deckContainer) scheduleRefit(state.deckContainer, 0);
+  }
+}
+
+/* ---------------- separate browser windows ---------------- */
+
+// v1 limitation, stated plainly: the two windows do NOT live-sync.
+// Each loads and saves through the server, exactly like having the app
+// open in two tabs today. A BroadcastChannel sync is a later round, not
+// this one.
+function openWindowPopout(pane) {
+  if (!state.project || state.windowPopouts[pane]) return;
+  const url = `#/project/${encodeURIComponent(state.project.slug)}?popout=${pane}`;
+  let win = null;
+  try {
+    // NOTE: no 'noopener' here on purpose. With 'noopener' window.open
+    // returns null (the popup still opens, but the opener gets no handle),
+    // and this window needs the handle for the placeholder, the
+    // closed-poll and Bring back. The popup is our own app on the same
+    // origin, so opener access is harmless.
+    win = window.open(url, '_blank');
+  } catch { /* popup blocked — fall through to the floating fallback */ }
+  if (!win) { floatPane(pane); return; } // blocked → float instead
+  state.windowPopouts[pane] = win;
+  applyReaderLayout();
+  saveReaderLayout();
+  startWindowPopoutWatch();
+}
+
+function bringBackWindowPopout(pane, { save = true } = {}) {
+  const win = state.windowPopouts[pane];
+  if (!win) return;
+  delete state.windowPopouts[pane];
+  try { win.close(); } catch { /* already gone */ }
+  applyReaderLayout({ save });
+  if (save) saveReaderLayout();
+  if (!Object.keys(state.windowPopouts).length) stopWindowPopoutWatch();
+}
+
+/* The user may close a popup by hand: poll for closed windows and
+   restore their panes automatically. */
+function startWindowPopoutWatch() {
+  if (state.windowPopoutTimer) return;
+  state.windowPopoutTimer = window.setInterval(() => {
+    let changed = false;
+    for (const pane of Object.keys(state.windowPopouts)) {
+      let closed = false;
+      try { closed = state.windowPopouts[pane]?.closed; } catch { closed = true; }
+      if (closed) { delete state.windowPopouts[pane]; changed = true; }
+    }
+    if (changed) { applyReaderLayout(); saveReaderLayout(); }
+    if (!Object.keys(state.windowPopouts).length) stopWindowPopoutWatch();
+  }, 1000);
+}
+
+function stopWindowPopoutWatch() {
+  if (state.windowPopoutTimer) {
+    window.clearInterval(state.windowPopoutTimer);
+    state.windowPopoutTimer = null;
+  }
+}
+
+/* One slim placeholder per pane open in a separate window, sitting in
+   that pane's grid slot: "Opened in a new window" + Bring back. Nav /
+   reading / notebook only — ai and files leave their placeholder inside
+   the right column (renderRightColumn), as the popped tab's body. */
+function renderWindowPopoutPlaceholders() {
+  const reader = $('#reader', view);
+  if (!reader) return;
+  for (const pane of ['nav', 'reading', 'notebook']) {
+    const sel = `.popout-placeholder[data-pane="${pane}"]`;
+    let ph = reader.querySelector(sel);
+    if (!state.windowPopouts[pane]) { ph?.remove(); continue; }
+    if (!ph) {
+      ph = document.createElement('div');
+      ph.className = 'popout-placeholder';
+      ph.dataset.pane = pane;
+      ph.style.gridColumn = String(PANE_GRID_COLUMN[pane]);
+      ph.style.gridRow = '2';
+      ph.innerHTML = `<p>Opened in a new window</p><button type="button" data-bring-back="${pane}">Bring back</button>`;
+      reader.appendChild(ph);
+    }
+    ph.style.display = '';
+  }
+}
+
+/* The ✨ Ask AI toggle and the AI column's × are the same action: show
+   the right column on the Ask AI tab (with the working pane, like the
+   AI preset) or hide the column. */
+function toggleAiPanel() {
+  if (state.panels.right && state.rightTab === 'ai') {
+    updatePanels({ ...state.panels, right: false });
+  } else {
+    state.rightTab = 'ai';
+    updatePanels({ ...state.panels, notebook: true, right: true });
+  }
+}
+
+/* The topbar Files button: show the right column on the Files tab, or
+   hide the column when it is already there. */
+function toggleFilesPanel() {
+  if (state.panels.right && state.rightTab === 'files') {
+    updatePanels({ ...state.panels, right: false });
+  } else {
+    state.rightTab = 'files';
+    updatePanels({ ...state.panels, right: true });
+  }
+}
+
+/* Switch the right column's tab (Files / Ask AI). No-op in a pop-out
+   window — that window shows one pane only. */
+function setRightTab(tab) {
+  if (state.popoutPane) return;
+  state.rightTab = tab === 'files' ? 'files' : 'ai';
+  applyReaderLayout();
 }
 
 /* Draggable divider (AV ResizableContainer pattern, without the docking
@@ -2835,10 +3377,8 @@ function bindDivider(div, key) {
       const dx = ev.clientX - startX;
       if (key === 'nav') {
         state.widths.nav = clampNavWidth(start.nav + dx);
-      } else if (key === 'ai') {
-        state.widths.ai = clampAiWidth(start.ai - dx);
-      } else if (key === 'files') {
-        state.widths.files = clampFilesWidth(start.files - dx);
+      } else if (key === 'right') {
+        state.widths.right = clampRightWidth(start.right - dx);
       } else {
         const s = splitReadingNotebook(startReadingPx + dx, total);
         state.widths.readingFr = s.readingFr;
@@ -2922,7 +3462,7 @@ function openLayoutMenu(anchorBtn) {
     ai: ['', '', 'ai'],
   };
   const names = { reading: 'Reading', navigation: 'Navigation', notetaking: 'Notetaking', ai: 'AI' };
-  const panelKeys = ['nav', 'reading', 'notebook', 'ai', 'files'];
+  const panelKeys = ['nav', 'reading', 'notebook', 'right'];
   const render = () => {
     el.innerHTML = `
       <div class="layout-grid">
@@ -2939,7 +3479,15 @@ function openLayoutMenu(anchorBtn) {
         ${panelKeys.map((key) => `
           <label class="layout-panel-row">
             <input type="checkbox" data-panel="${key}" ${state.panels[key] ? 'checked' : ''}>
-            <span>${{ nav: 'Chapters', reading: 'Reading pane', notebook: 'Working pane', ai: 'AI panel', files: 'Files panel' }[key]}</span>
+            <span>${{ nav: 'Chapters', reading: 'Reading pane', notebook: 'Working pane', right: 'Right column' }[key]}</span>
+          </label>`).join('')}
+      </div>
+      <div class="menu-section">Pop-out</div>
+      <div class="layout-popout">
+        ${[['floating', 'Floating window'], ['window', 'New browser window'], ['ask', 'Ask each time']].map(([value, label]) => `
+          <label class="layout-panel-row">
+            <input type="radio" name="popout-mode" value="${value}" ${state.popoutMode === value ? 'checked' : ''}>
+            <span>${label}</span>
           </label>`).join('')}
       </div>`;
     $$('.layout-card', el).forEach((card) => {
@@ -2947,11 +3495,14 @@ function openLayoutMenu(anchorBtn) {
       card.addEventListener('click', pick);
       card.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pick(); } });
     });
-    $$('.layout-panel-row input', el).forEach((box) => {
+    $$('.layout-panels input', el).forEach((box) => {
       box.addEventListener('change', () => {
         updatePanels({ ...state.panels, [box.dataset.panel]: box.checked });
         render(); // refresh the active-card highlight; the menu stays open
       });
+    });
+    $$('.layout-popout input', el).forEach((radio) => {
+      radio.addEventListener('change', () => { setPopoutMode(radio.value); });
     });
   };
   render();
@@ -3033,6 +3584,7 @@ async function renderReadingPane() {
         <button type="button" class="reading-tab${state.leftTab === 'slides' ? ' active' : ''}" data-left-tab="slides" role="tab">Slides</button>
         ${hasVideos ? `<button type="button" class="reading-tab${state.leftTab === 'video' ? ' active' : ''}" data-left-tab="video" role="tab">Video</button>` : ''}
         <button type="button" class="reading-tab${state.leftTab === 'preview' ? ' active' : ''}" data-left-tab="preview" role="tab">Markdown preview</button>
+        ${popoutButtonHtml('reading')}
       </div>
       <div class="reading-tab-panels">
         <div class="reading-tab-panel" id="panel-pdf" ${state.leftTab === 'pdf' ? '' : 'hidden'}>
@@ -3102,6 +3654,7 @@ async function renderReadingPane() {
     // shows the "no reader yet" note.
     if (hasPdfSource) await loadPdf(fileUrl, sourceUrl);
     applyLeftTab();
+    syncFloatChrome('reading');
     return;
   }
   if (kind === 'video') {
@@ -3137,6 +3690,14 @@ async function renderReadingPane() {
     pane.innerHTML = `<p class="reading-note">This project kind has no reader yet.
       <a href="${esc(fileUrl)}">Download the source file</a>.</p>`;
   }
+  // Non-tabbed kinds have no tab bar for the ⧉ button: it sits at the
+  // pane's top-right corner instead.
+  if (!$('#reading-tabs', pane)) {
+    const corner = makePopoutButton('reading');
+    corner.classList.add('popout-corner-btn');
+    pane.appendChild(corner);
+  }
+  syncFloatChrome('reading');
 }
 
 /* The deck for the chapter the reader is on (the Slides tab default), or
@@ -4723,7 +5284,7 @@ function renderChapterPanel() {
     const editLinks = state.editChapterLinks;
     panel.innerHTML = `<div class="chapter-head"><h2>Chapters</h2>
       <button type="button" id="edit-links-toggle" class="chapter-edit-toggle${editLinks ? ' active' : ''}"
-        aria-pressed="${editLinks}" title="Show the chapter → note heading link dropdowns">✎ Edit links</button></div>${sourceNote}` + state.outline.map((ch, i) => {
+        aria-pressed="${editLinks}" title="Show the chapter → note heading link dropdowns">✎ Edit links</button>${popoutButtonHtml('nav')}</div>${sourceNote}` + state.outline.map((ch, i) => {
       const matched = resolvedChapterHeading(ch);
       const isActive = state.activeChapter === normalizeHeading(ch.title);
       const indent = ch.depth ? ` style="padding-left:${16 + ch.depth * 14}px"` : '';
@@ -4768,12 +5329,13 @@ function renderChapterPanel() {
       });
     });
     bindVideoRows();
+    syncFloatChrome('nav');
     return;
   }
 
   // No PDF outline (or not a PDF): the master note's ## headings are the nav.
   const headings = notesMdHeadings();
-  panel.innerHTML = `<h2>${kind === 'pdf' ? 'Headings' : 'Notes'}</h2>${sourceNote}` +
+  panel.innerHTML = `<div class="chapter-head"><h2>${kind === 'pdf' ? 'Headings' : 'Notes'}</h2>${popoutButtonHtml('nav')}</div>${sourceNote}` +
     (headings.length
       ? headings.map((h, i) => `
           <button type="button" class="chapter-row${state.activeChapter === h.norm ? ' active' : ''}"
@@ -4790,6 +5352,7 @@ function renderChapterPanel() {
     });
   });
   bindVideoRows();
+  syncFloatChrome('nav');
 }
 
 function setActiveChapter(chapter, { scrollNotebook = false, scrollPdf = false } = {}) {
@@ -5432,6 +5995,8 @@ function renderNotebookPane() {
   status.className = 'save-status';
   status.id = 'save-status';
   tabs.appendChild(status);
+  // Pop-out button at the far right of the tab bar.
+  tabs.appendChild(makePopoutButton('notebook'));
 
   // A rename in progress survives a re-render (e.g. the pending tab
   // switch behind a double-click on an inactive tab recreates the
@@ -5449,6 +6014,7 @@ function renderNotebookPane() {
   refreshFilesLists();
 
   renderNotebookBody();
+  syncFloatChrome('notebook');
 }
 
 /* ---------------- Files directory ---------------- */
@@ -5474,12 +6040,14 @@ function renderFilesPanel() {
   addBtn.title = 'Add a note or notebook';
   addBtn.addEventListener('click', (e) => openAddMenu(e.currentTarget));
   head.appendChild(addBtn);
+  head.appendChild(makePopoutButton('files'));
   aside.appendChild(head);
   const host = document.createElement('div');
   host.className = 'files-panel';
   host.id = 'files-panel';
   aside.appendChild(host);
   renderFilesList(host);
+  syncFloatChrome('files');
 }
 
 /* Language tag for a notebook row: the + menu's create entries use the
@@ -8639,15 +9207,13 @@ function aiThread() {
   return state.aiThreads[key];
 }
 
-/* The AI panel is its own column on the far right of the reader (AI mode
-   only — never open in Navigation or Notetaking). Head: two tabs (Note AI |
-   Code AI) + a close × that returns to Notetaking. Body: #ai-panel, rendered
-   by renderAiPanel. */
+/* The AI panel lives in the right column's Ask AI tab. Head: three tabs
+   (Note AI | Code AI | Markdown AI) + a close × that hides the column.
+   Body: #ai-panel, rendered by renderAiPanel. Visibility is
+   renderRightColumn's job — this only builds the content. */
 function renderAiColumn() {
   const col = $('#ai-column', view);
   if (!col) return;
-  if (!state.panels.ai) { col.hidden = true; return; }
-  col.hidden = false;
   if (col.dataset.built !== '1') {
     col.dataset.built = '1';
     col.innerHTML = `
@@ -8661,6 +9227,7 @@ function renderAiColumn() {
       </div>
       <div class="ai-model-row">
         <label>Model <select id="ai-model" aria-label="AI model"></select></label>
+        ${popoutButtonHtml('ai')}
       </div>
       <div class="ai-column-body" id="ai-panel"></div>`;
     $$('.ai-tab', col).forEach((btn) => {
@@ -8680,6 +9247,7 @@ function renderAiColumn() {
     btn.classList.toggle('active', btn.dataset.aiTab === state.aiTab);
   });
   renderAiPanel();
+  syncFloatChrome('ai');
 }
 
 /* The model picker (AV AiAssistant style): the server lists the models
@@ -8723,7 +9291,7 @@ function syncAiModelSelect() {
 function renderAiPanel() {
   const panel = $('#ai-panel', view);
   if (!panel) return;
-  if (!state.panels.ai) { panel.innerHTML = ''; panel.dataset.key = ''; return; }
+  if (!state.panels.right) { panel.innerHTML = ''; panel.dataset.key = ''; return; }
   const key = `${state.aiTab}:${notebookKey()}`;
   if (panel.dataset.key !== key) {
     panel.dataset.key = key;
@@ -8868,7 +9436,7 @@ function pinAiCodeTarget(idx) {
     cell, // identity for Apply — see resolveAiTargetCell
   };
   state.aiTab = 'code';
-  if (!state.panels.ai) toggleAiPanel();
+  if (!state.panels.right || state.rightTab !== 'ai') toggleAiPanel();
   renderAiColumn();
   // renderAiPanel skips the thread when the tab did not change, so without
   // this the target chip would keep showing the previous cell.
@@ -9051,7 +9619,7 @@ function showOverlongPromptActions({ statusEl, input, prompt, clearThread, resen
 
 async function askAiCode() {
   const panel = $('#ai-panel', view);
-  if (!panel || !state.panels.ai || state.aiTab !== 'code') return;
+  if (!panel || !state.panels.right || state.aiTab !== 'code') return;
   const input = $('#ai-code-prompt', panel);
   const statusEl = $('#ai-code-status', panel);
   const sendBtn = $('#ai-code-send', panel);
@@ -9230,7 +9798,7 @@ function pinAiMdTarget(idx) {
     cell, // identity for Apply — see resolveAiTargetCell
   };
   state.aiTab = 'markdown';
-  if (!state.panels.ai) toggleAiPanel();
+  if (!state.panels.right || state.rightTab !== 'ai') toggleAiPanel();
   renderAiColumn();
   // renderAiPanel skips the thread when the tab did not change, so without
   // this the target chip would keep showing the previous cell.
@@ -9309,7 +9877,7 @@ function renderAiMdThread() {
 
 async function askAiMd() {
   const panel = $('#ai-panel', view);
-  if (!panel || !state.panels.ai || state.aiTab !== 'markdown') return;
+  if (!panel || !state.panels.right || state.aiTab !== 'markdown') return;
   const input = $('#ai-md-prompt', panel);
   const statusEl = $('#ai-md-status', panel);
   const sendBtn = $('#ai-md-send', panel);
@@ -9640,7 +10208,7 @@ function renderAiThread() {
 
 async function askAi() {
   const panel = $('#ai-panel', view);
-  if (!panel || !state.panels.ai) return;
+  if (!panel || !state.panels.right) return;
   const input = $('#ai-prompt', panel);
   const statusEl = $('#ai-status', panel);
   const sendBtn = $('#ai-send', panel);
