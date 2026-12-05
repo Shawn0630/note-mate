@@ -1449,22 +1449,12 @@ input[type="text"].note-tab-input {
 .ai-column-head {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
   gap: 8px;
   padding: 8px 10px;
   border-bottom: 1px solid var(--line);
   flex: none;
 }
-.ai-tabs { display: flex; gap: 4px; flex: 1; min-width: 0; }
-.ai-tab {
-  border: 1px solid transparent;
-  background: transparent;
-  border-radius: 7px;
-  padding: 6px 12px;
-  font-size: 13.5px;
-  color: var(--ink-soft);
-  white-space: nowrap;
-}
-.ai-tab.active { background: var(--accent-soft); color: var(--ink); font-weight: 700; }
 #ai-close { border: none; background: transparent; font-size: 16px; padding: 4px 8px; color: var(--ink-soft); }
 .ai-column-body {
   flex: 1;
@@ -1501,7 +1491,20 @@ input[type="text"].note-tab-input {
 .ai-md-proposal { background: var(--paper-dim); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; margin: 0 0 8px; }
 .ai-md-proposal > :first-child { margin-top: 0; }
 .ai-md-proposal > :last-child { margin-bottom: 0; }
-.ai-clear { align-self: flex-start; margin-top: 10px; font-size: 12.5px; padding: 4px 10px; }
+.ai-clear-icon {
+  flex: none;
+  border: 1px solid transparent;
+  background: transparent;
+  border-radius: 6px;
+  color: var(--ink-soft);
+  padding: 3px 7px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+}
+.ai-clear-icon:hover { background: rgba(138, 90, 43, .1); color: var(--ink); }
+.ai-clear-icon[hidden] { display: none; }
+.ai-clear-icon svg { width: 15px; height: 15px; }
 /* In the column the thread takes the free space and scrolls; the input
    row stays pinned at the bottom. */
 .ai-column-body .ai-thread { flex: 1; max-height: none; min-height: 120px; }

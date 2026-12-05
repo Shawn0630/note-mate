@@ -9277,10 +9277,15 @@ function aiThread() {
   return state.aiThreads[key];
 }
 
-/* The AI panel lives in the right column's Ask AI tab. Head: three tabs
-   (Note AI | Code AI | Markdown AI) + a close × that hides the column.
-   Body: #ai-panel, rendered by renderAiPanel. Visibility is
-   renderRightColumn's job — this only builds the content. */
+/* The AI panel lives in the right column's Ask AI tab. Head: just a
+   close × that hides the column — the tab row is gone (the right
+   activity bar is the only tab switcher now; its active icon shows
+   which tab is open). Body: #ai-panel, rendered by renderAiPanel.
+   Visibility is renderRightColumn's job — this only builds the
+   content. */
+// Trash icon for the per-tab Clear session button in the Model row
+// (one button per tab; only the active tab's is shown).
+const CLEAR_SESSION_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2M6.5 7l1 13h9l1-13M10 11v6M14 11v6"/></svg>';
 function renderAiColumn() {
   const col = $('#ai-column', view);
   if (!col) return;
@@ -9288,34 +9293,40 @@ function renderAiColumn() {
     col.dataset.built = '1';
     col.innerHTML = `
       <div class="ai-column-head">
-        <div class="ai-tabs" role="tablist" aria-label="AI">
-          <button type="button" class="ai-tab" data-ai-tab="note" role="tab">✨ Note AI</button>
-          <button type="button" class="ai-tab" data-ai-tab="code" role="tab">&lt;/&gt; Code AI</button>
-          <button type="button" class="ai-tab" data-ai-tab="markdown" role="tab">✎ Markdown AI</button>
-        </div>
         <button type="button" id="ai-close" title="Close the AI panel (back to Notetaking)">✕</button>
       </div>
       <div class="ai-model-row">
         <label>Model <select id="ai-model" aria-label="AI model"></select></label>
         ${popoutButtonHtml('ai')}
+        <button type="button" id="ai-clear" class="ai-clear-icon" title="Clear session">${CLEAR_SESSION_ICON}</button>
+        <button type="button" id="ai-code-clear" class="ai-clear-icon" title="Clear session">${CLEAR_SESSION_ICON}</button>
+        <button type="button" id="ai-md-clear" class="ai-clear-icon" title="Clear session">${CLEAR_SESSION_ICON}</button>
       </div>
       <div class="ai-column-body" id="ai-panel"></div>`;
-    $$('.ai-tab', col).forEach((btn) => {
-      btn.addEventListener('click', () => {
-        state.aiTab = btn.dataset.aiTab;
-        renderAiColumn();
-      });
-    });
     $('#ai-close', col).addEventListener('click', () => toggleAiPanel());
     $('#ai-model', col).addEventListener('change', (e) => {
       state.aiModel = e.target.value || '';
       try { window.localStorage.setItem(AI_MODEL_KEY, state.aiModel); } catch { /* ignore */ }
     });
+    $('#ai-clear', col).addEventListener('click', () => {
+      aiThread().messages = [];
+      renderAiThread();
+    });
+    $('#ai-code-clear', col).addEventListener('click', () => {
+      aiCodeThread().messages = [];
+      renderAiCodeThread();
+    });
+    $('#ai-md-clear', col).addEventListener('click', () => {
+      aiMdThread().messages = [];
+      renderAiMdThread();
+    });
     loadAiModels();
   }
-  $$('.ai-tab', col).forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.aiTab === state.aiTab);
-  });
+  // Only the active tab's Clear icon shows in the Model row.
+  for (const [tab, sel] of Object.entries({ note: '#ai-clear', code: '#ai-code-clear', markdown: '#ai-md-clear' })) {
+    const btn = $(sel, col);
+    if (btn) btn.hidden = state.aiTab !== tab;
+  }
   renderAiPanel();
   syncFloatChrome('ai');
 }
@@ -9373,15 +9384,10 @@ function renderAiPanel() {
           <input type="text" id="ai-code-prompt" placeholder="What should the code do? e.g. plot the attention weights" autocomplete="off">
           <button type="button" class="primary" id="ai-code-send">Send</button>
         </div>
-        <div class="ai-status" id="ai-code-status"></div>
-        <button type="button" id="ai-code-clear" class="ai-clear">Clear session</button>`;
+        <div class="ai-status" id="ai-code-status"></div>`;
       $('#ai-code-send', panel).addEventListener('click', askAiCode);
       $('#ai-code-prompt', panel).addEventListener('keydown', (e) => {
         if (e.key === 'Enter') { e.preventDefault(); askAiCode(); }
-      });
-      $('#ai-code-clear', panel).addEventListener('click', () => {
-        aiCodeThread().messages = [];
-        renderAiCodeThread();
       });
       renderAiCodeThread();
     } else if (state.aiTab === 'markdown') {
@@ -9392,15 +9398,10 @@ function renderAiPanel() {
           <input type="text" id="ai-md-prompt" placeholder="What should the note say? e.g. explain what xenc is in 3 bullets" autocomplete="off">
           <button type="button" class="primary" id="ai-md-send">Send</button>
         </div>
-        <div class="ai-status" id="ai-md-status"></div>
-        <button type="button" id="ai-md-clear" class="ai-clear">Clear session</button>`;
+        <div class="ai-status" id="ai-md-status"></div>`;
       $('#ai-md-send', panel).addEventListener('click', askAiMd);
       $('#ai-md-prompt', panel).addEventListener('keydown', (e) => {
         if (e.key === 'Enter') { e.preventDefault(); askAiMd(); }
-      });
-      $('#ai-md-clear', panel).addEventListener('click', () => {
-        aiMdThread().messages = [];
-        renderAiMdThread();
       });
       renderAiMdThread();
     } else {
@@ -9415,8 +9416,7 @@ function renderAiPanel() {
           <input type="text" id="ai-prompt" placeholder="What should the AI write? e.g. summarize this chapter in 5 bullets" autocomplete="off">
           <button type="button" class="primary" id="ai-send">Send</button>
         </div>
-        <div class="ai-status" id="ai-status"></div>
-        <button type="button" id="ai-clear" class="ai-clear">Clear session</button>`;
+        <div class="ai-status" id="ai-status"></div>`;
       const chipsEl = $('#ai-chips', panel);
       AI_QUICK_CHIPS.forEach((chip) => {
         const b = document.createElement('button');
@@ -9429,10 +9429,6 @@ function renderAiPanel() {
       $('#ai-send', panel).addEventListener('click', askAi);
       $('#ai-prompt', panel).addEventListener('keydown', (e) => {
         if (e.key === 'Enter') { e.preventDefault(); askAi(); }
-      });
-      $('#ai-clear', panel).addEventListener('click', () => {
-        aiThread().messages = [];
-        renderAiThread();
       });
       renderAiThread();
     }
