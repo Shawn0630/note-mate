@@ -565,7 +565,8 @@ window.addEventListener('hashchange', route);
 // data — a slug collision keeps the existing project and is reported.
 let adminCallsOffset = 0;
 let adminCallsLimit = 20;
-let adminTab = 'calls'; // 'calls' | 'data' — in-memory only, default AI calls.
+let adminTab = 'calls'; // 'calls' | 'data' | 'settings' — in-memory only, default AI calls.
+let adminPackagesJobTimer = null; // polling timer for an install/remove job
 
 function adminCallFeatureLabel(feature) {
   return { 'ai-note': 'Note AI', 'ai-code': 'Code AI', 'ai-markdown': 'Markdown AI', 'ai-import': 'AI import', 'ai-material': 'Fill with AI' }[feature] || feature;
@@ -626,6 +627,96 @@ async function loadAdminCalls() {
   });
 }
 
+async function loadPyrightStatus() {
+  const host = $('#admin-pyright-status', view);
+  if (!host) return;
+  try {
+    const s = await apiGet('/api/admin/pyright-status');
+    const bits = [];
+    if (s.version) bits.push(`Pyright ${s.version}`);
+    bits.push(
+      s.state === 'running' ? 'server running'
+      : s.state === 'starting' ? 'server starting'
+      : s.state === 'failed' ? 'server failed to start'
+      : 'server not started yet (starts on the first Pyright completion)',
+    );
+    if (s.lastError) bits.push(`last error: ${s.lastError}`);
+    if (s.fallbackCount) bits.push(`fell back to Jedi ${s.fallbackCount} time${s.fallbackCount === 1 ? '' : 's'}`);
+    host.textContent = bits.join(' — ');
+  } catch (err) {
+    host.textContent = `Could not load Pyright status: ${err.message}`;
+  }
+}
+
+async function loadAdminSettings() {
+  try {
+    const s = await apiGet('/api/admin/settings');
+    const engine = s.completionEngine || 'jedi';
+    $$('input[name="admin-completion-engine"]', view).forEach((r) => { r.checked = r.value === engine; });
+  } catch (err) {
+    const st = $('#admin-completion-status', view);
+    if (st) st.textContent = `Could not load settings: ${err.message}`;
+  }
+  loadPyrightStatus();
+  loadAdminPackages();
+}
+
+async function loadAdminPackages() {
+  const host = $('#admin-packages', view);
+  if (!host) return;
+  host.innerHTML = '<p class="manage-status">Loading…</p>';
+  let data;
+  try {
+    data = await apiGet('/api/admin/packages');
+  } catch (err) {
+    host.innerHTML = `<p class="manage-status error">Could not load packages: ${esc(err.message)}</p>`;
+    return;
+  }
+  const pyEl = $('#admin-packages-python', view);
+  if (pyEl) pyEl.textContent = data.python || 'python3';
+  const pkgs = Array.isArray(data.packages) ? data.packages : [];
+  if (!pkgs.length) { host.innerHTML = '<p class="manage-status">No packages installed.</p>'; return; }
+  host.innerHTML = `<table class="admin-table"><thead><tr><th>Package</th><th>Version</th><th>Recorded</th><th></th></tr></thead><tbody>${pkgs.map((p) => `<tr>
+      <td>${esc(p.name)}</td><td>${esc(p.version || '—')}</td>
+      <td>${p.recorded ? 'Yes — survives rebuilds' : 'No'}</td>
+      <td><button type="button" class="mini-btn" data-remove-pkg="${esc(p.name)}">Remove</button></td>
+    </tr>`).join('')}</tbody></table>`;
+  $$('[data-remove-pkg]', host).forEach((btn) => {
+    btn.addEventListener('click', () => startPackageJob('remove', btn.dataset.removePkg));
+  });
+}
+
+async function startPackageJob(kind, specifier) {
+  const statusEl = $('#admin-packages-status', view);
+  const label = kind === 'install' ? `Install ${specifier}` : `Remove ${specifier}`;
+  if (statusEl) statusEl.textContent = `${label} — starting…`;
+  let jobId;
+  try {
+    const res = await apiJson(`/api/admin/packages/${kind}`, 'POST', kind === 'install' ? { specifier } : { package: specifier });
+    jobId = res.jobId;
+  } catch (err) {
+    if (statusEl) statusEl.textContent = `${label} failed: ${err.message}`;
+    return;
+  }
+  if (adminPackagesJobTimer) clearInterval(adminPackagesJobTimer);
+  adminPackagesJobTimer = setInterval(async () => {
+    let job;
+    try {
+      job = await apiGet(`/api/admin/packages/jobs/${jobId}`);
+    } catch (err) {
+      if (statusEl) statusEl.textContent = `Could not check job: ${err.message}`;
+      clearInterval(adminPackagesJobTimer); adminPackagesJobTimer = null;
+      return;
+    }
+    if (statusEl) statusEl.textContent = job.detail || `${label} — ${job.status}…`;
+    if (job.status === 'done' || job.status === 'failed') {
+      clearInterval(adminPackagesJobTimer); adminPackagesJobTimer = null;
+      if (statusEl) statusEl.textContent = job.status === 'done' ? (job.detail || `${label} done.`) : `${label} failed: ${job.error || 'unknown error'}`;
+      loadAdminPackages();
+    }
+  }, 1000);
+}
+
 async function renderAdminPage() {
   resetReaderState();
   view.innerHTML = `
@@ -637,6 +728,7 @@ async function renderAdminPage() {
     <div class="admin-tabs" role="tablist">
       <button type="button" class="admin-tab${adminTab === 'calls' ? ' active' : ''}" id="admin-tab-calls-btn" role="tab" aria-selected="${adminTab === 'calls'}">AI calls</button>
       <button type="button" class="admin-tab${adminTab === 'data' ? ' active' : ''}" id="admin-tab-data-btn" role="tab" aria-selected="${adminTab === 'data'}">Data</button>
+      <button type="button" class="admin-tab${adminTab === 'settings' ? ' active' : ''}" id="admin-tab-settings-btn" role="tab" aria-selected="${adminTab === 'settings'}">Settings</button>
     </div>
     <div class="admin-card">
     <div class="manage-section admin-panel" id="admin-panel-calls" role="tabpanel"${adminTab === 'calls' ? '' : ' hidden'}>
@@ -685,19 +777,65 @@ async function renderAdminPage() {
       </div>
       <div id="sync-log"><p class="manage-status">Loading…</p></div>
     </div>
+    <div class="manage-section admin-panel" id="admin-panel-settings" role="tabpanel"${adminTab === 'settings' ? '' : ' hidden'}>
+      <div class="admin-subhead">Code completion</div>
+      <p class="manage-status">Python completion in notebook cells. Jedi is the static-analysis default; Pyright is the type-aware engine — it can complete a variable through a unary minus (<code>loss = -probs…</code> → <code>loss.</code>), which Jedi cannot. The choice takes effect immediately, no restart.</p>
+      <div class="manage-actions" role="radiogroup" aria-label="Python completion engine">
+        <label class="admin-radio"><input type="radio" name="admin-completion-engine" value="jedi"> Jedi</label>
+        <label class="admin-radio"><input type="radio" name="admin-completion-engine" value="pyright"> Pyright</label>
+        <span class="manage-status" id="admin-completion-status"></span>
+      </div>
+      <div class="manage-status" id="admin-pyright-status"></div>
+      <div class="admin-subhead">Python packages</div>
+      <p class="manage-status">The container's one Python environment (<span id="admin-packages-python">python3</span>). Installs made here are recorded, so they survive rebuilds — a plain pip install does not. No conda, no per-project environments.</p>
+      <div class="manage-actions">
+        <input type="text" id="admin-packages-install-input" placeholder="package, e.g. requests or requests==2.32.0" aria-label="Package to install">
+        <button class="primary" id="admin-packages-install-btn">Install</button>
+        <span class="manage-status" id="admin-packages-status"></span>
+      </div>
+      <div id="admin-packages"><p class="manage-status">Loading…</p></div>
+    </div>
     </div>
   </div>`;
   const setAdminTab = (tab) => {
     adminTab = tab;
-    $('#admin-tab-calls-btn', view).classList.toggle('active', tab === 'calls');
-    $('#admin-tab-data-btn', view).classList.toggle('active', tab === 'data');
-    $('#admin-tab-calls-btn', view).setAttribute('aria-selected', String(tab === 'calls'));
-    $('#admin-tab-data-btn', view).setAttribute('aria-selected', String(tab === 'data'));
-    $('#admin-panel-calls', view).hidden = tab !== 'calls';
-    $('#admin-panel-data', view).hidden = tab !== 'data';
+    for (const t of ['calls', 'data', 'settings']) {
+      $(`#admin-tab-${t}-btn`, view).classList.toggle('active', tab === t);
+      $(`#admin-tab-${t}-btn`, view).setAttribute('aria-selected', String(tab === t));
+      $(`#admin-panel-${t}`, view).hidden = tab !== t;
+    }
+    if (tab === 'settings') loadAdminSettings();
   };
   $('#admin-tab-calls-btn', view).addEventListener('click', () => setAdminTab('calls'));
   $('#admin-tab-data-btn', view).addEventListener('click', () => setAdminTab('data'));
+  $('#admin-tab-settings-btn', view).addEventListener('click', () => setAdminTab('settings'));
+  $$('input[name="admin-completion-engine"]', view).forEach((r) => {
+    r.addEventListener('change', async () => {
+      const statusEl = $('#admin-completion-status', view);
+      if (statusEl) statusEl.textContent = 'Saving…';
+      try {
+        const saved = await apiJson('/api/admin/settings', 'POST', { completionEngine: r.value });
+        if (statusEl) statusEl.textContent = `Saved — Python completion now uses ${saved.completionEngine === 'pyright' ? 'Pyright' : 'Jedi'}.`;
+      } catch (err) {
+        if (statusEl) statusEl.textContent = `Could not save: ${err.message}`;
+        loadAdminSettings(); // restore the radio to the saved value
+      }
+      loadPyrightStatus();
+    });
+  });
+  $('#admin-packages-install-btn', view).addEventListener('click', () => {
+    const input = $('#admin-packages-install-input', view);
+    const spec = input.value.trim();
+    if (!spec) {
+      const st = $('#admin-packages-status', view);
+      if (st) st.textContent = 'Enter a package name, e.g. requests.';
+      return;
+    }
+    startPackageJob('install', spec);
+  });
+  $('#admin-packages-install-input', view).addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); $('#admin-packages-install-btn', view).click(); }
+  });
   $('#admin-calls-reload', view).addEventListener('click', () => { loadAdminCalls(); });
   $('#admin-calls-prev', view).addEventListener('click', () => {
     adminCallsOffset = Math.max(0, adminCallsOffset - adminCallsLimit);
@@ -792,6 +930,7 @@ async function renderAdminPage() {
   loadAdminCalls();
   renderSyncStatus();
   loadSyncLog();
+  if (adminTab === 'settings') loadAdminSettings();
 }
 
 // A refresh mid-scroll (or mid-flight after a chapter click) should keep
@@ -7654,6 +7793,9 @@ async function saveActiveMdNote(showStatus) {
 }
 
 async function saveNotebook() {
+  // Blur can fire after navigation (e.g. reader -> Admin) already nulled
+  // the reader state via resetReaderState(); there is nothing to save then.
+  if (!state.project || !state.activeNotebook) return;
   const text = JSON.stringify(state.activeNotebook, null, 2);
   state.activeNoteContent = text;
   const slug = encodeURIComponent(state.project.slug);

@@ -10,8 +10,11 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   scanNotebookImports, classifyImports, localModuleNames,
-  packageForImport, checkImportable, pipInstall,
-  loadRecordedPackages, recordInstalledPackages, ensureRecordedPackages,
+  packageForImport, checkImportable, pipInstall, pipUninstall,
+  listInstalledPackages, loadRecordedPackages, recordInstalledPackages,
+  removeRecordedPackages, ensureRecordedPackages,
+  validatePackageSpecifier, validatePackageName,
+  normalizePackageName, packageBaseName,
 } from '../src/pyPackages.js';
 
 const notebook = (sources) => ({
@@ -183,6 +186,67 @@ test('ensureRecordedPackages: a failed import check is reported, not thrown', as
       (await loadRecordedPackages(tmp)).map((p) => ({ package: p.package, importName: p.importName })),
       [{ package: 'cowsay', importName: 'cowsay' }],
     );
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('validatePackageSpecifier: names, extras, pins; rejects URLs, flags, shell metachars', () => {
+  for (const good of ['requests', 'requests==2.32.0', 'requests>=2.0,<3', 'requests[socks]', 'requests[socks]>=2.0', 'Pillow', 'python-dotenv', 'a1-b2_c3']) {
+    assert.deepEqual(validatePackageSpecifier(good).ok, true, good);
+  }
+  assert.equal(validatePackageSpecifier('requests==2.32.0').name, 'requests');
+  for (const bad of ['', '  ', 'requests; rm -rf /', 'https://example.com/x.tar.gz', 'pkg@https://x', '--index-url https://x', 'requests | cat', 'requests$(id)', 'foo/bar', '-requests', 'requests==', 'requests[', 'requests == 2.0 ']) {
+    assert.equal(validatePackageSpecifier(bad).ok, false, JSON.stringify(bad));
+  }
+  // A spaced pin is rejected (no whitespace inside a specifier).
+  assert.equal(validatePackageSpecifier('requests == 2.0').ok, false);
+});
+
+test('validatePackageName + normalizePackageName + packageBaseName', () => {
+  assert.deepEqual(validatePackageName('scikit-learn'), { ok: true, name: 'scikit-learn' });
+  assert.equal(validatePackageName('foo;bar').ok, false);
+  assert.equal(validatePackageName('').ok, false);
+  assert.equal(normalizePackageName('Pillow'), 'pillow');
+  assert.equal(normalizePackageName('python_dateutil'), 'python-dateutil');
+  assert.equal(packageBaseName('requests[socks]==2.32.0'), 'requests');
+  assert.equal(packageBaseName('requests'), 'requests');
+});
+
+test('listInstalledPackages: parses pip list JSON, sorted; bad output throws', async () => {
+  const runImpl = async () => ({ stdout: JSON.stringify([{ name: 'requests', version: '2.32.0' }, { name: 'cowsay', version: '6.1' }]), stderr: '' });
+  assert.deepEqual(await listInstalledPackages({ runImpl }), [
+    { name: 'cowsay', version: '6.1' },
+    { name: 'requests', version: '2.32.0' },
+  ]);
+  await assert.rejects(listInstalledPackages({ runImpl: async () => ({ stdout: 'not json', stderr: '' }) }), /unexpected output/);
+  await assert.rejects(listInstalledPackages({ runImpl: async () => { throw new Error('no pip'); } }), /could not list/);
+});
+
+test('pipUninstall: per-package results, one failure does not stop the rest', async () => {
+  const calls = [];
+  const runImpl = async (cmd, args) => {
+    calls.push(args.join(' '));
+    if (args.includes('badpkg')) throw new Error('not installed');
+    return { stdout: 'ok', stderr: '' };
+  };
+  const results = await pipUninstall(['cowsay', 'badpkg'], { runImpl, pythonCmd: 'python3' });
+  assert.deepEqual(results.map((r) => r.ok), [true, false]);
+  assert.ok(calls.every((c) => c.includes('pip uninstall') && c.includes('-y') && c.includes('--break-system-packages')));
+  assert.ok(calls.some((c) => c.includes('cowsay')));
+});
+
+test('removeRecordedPackages: drops by base name (a pinned entry is removed by the bare name)', async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'nm-pypackages-'));
+  try {
+    await recordInstalledPackages(tmp, [
+      { package: 'cowsay==6.1', importName: 'cowsay' },
+      { package: 'requests', importName: 'requests' },
+    ]);
+    const kept = await removeRecordedPackages(tmp, ['cowsay']);
+    assert.deepEqual(kept.map((p) => p.package), ['requests']);
+    const kept2 = await removeRecordedPackages(tmp, ['not-there']);
+    assert.deepEqual(kept2.map((p) => p.package), ['requests']);
   } finally {
     await fs.rm(tmp, { recursive: true, force: true });
   }

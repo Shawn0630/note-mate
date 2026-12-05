@@ -2114,6 +2114,8 @@ body.popout-window .activity-bar { display: none; }
 
 /* Tables: fixed layout with set column widths, so columns never spread
    across a wide page and long text wraps inside its own column. */
+.admin-radio { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; }
+#admin-packages-install-input { flex: 1; min-width: 0; padding: 7px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--paper); color: var(--ink); font-size: 13px; }
 .admin-table { width: 100%; table-layout: fixed; border-collapse: collapse; font-size: 12.5px; margin-top: 8px; }
 .admin-table th { text-align: left; font-size: 11px; text-transform: uppercase; letter-spacing: .6px; color: var(--ink-faint); padding: 4px 8px 4px 0; border-bottom: 1px solid var(--line); }
 .admin-table td { padding: 6px 8px 6px 0; border-bottom: 1px solid var(--line); vertical-align: top; overflow-wrap: anywhere; }

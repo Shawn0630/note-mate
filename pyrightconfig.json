@@ -1,0 +1,11 @@
+{
+  // Pyright defaults for the completion engine (src/pyrightClient.js).
+  // The server sends the same analysis settings via initializationOptions
+  // at runtime (and resolves pythonPath to the container's python3
+  // there); this file documents the defaults and covers direct
+  // `npx pyright` runs against the repo.
+  "typeCheckingMode": "basic",
+  "autoSearchPaths": true,
+  "useLibraryCodeForTypes": true,
+  "diagnosticMode": "openFilesOnly"
+}

@@ -42,7 +42,10 @@ FROM node:22-bookworm-slim
 # analysis for Python code completion in notebook cells — it never
 # executes the code). A build-time install like torch/scipy, not a
 # runtime-recorded package, so completion works on a fresh container
-# without a first-run install.
+# without a first-run install. Pyright (the Admin-selectable second
+# completion engine) rides `npm ci --omit=dev` instead: it is a runtime
+# npm dependency in package.json, and the server spawns its bundled
+# `pyright-langserver --stdio` from node_modules.
 RUN apt-get update && apt-get install -y --no-install-recommends \
       python3 \
       python3-pip \

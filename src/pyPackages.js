@@ -337,3 +337,118 @@ export async function ensureRecordedPackages(dataDir, opts = {}) {
     alreadyPresent,
   };
 }
+
+/** pip list is fast; one uninstall gets 2 minutes. */
+export const PIP_LIST_TIMEOUT_MS = 30000;
+export const PIP_UNINSTALL_TIMEOUT_MS = 120000;
+
+/**
+ * A pip specifier the Admin install box accepts: a distribution name,
+ * optionally with extras and version constraints — `requests`,
+ * `requests==2.32.0`, `requests[socks]>=2.0,<3`. Anything else is
+ * rejected: no URLs (`pkg@https://…`), no paths, no flags, no shell
+ * metacharacters. This runs through `spawn` with an argv array (never
+ * a shell string), but the validator is still the first line of
+ * defence — a specifier is user input typed into a text box.
+ */
+const SPECIFIER_RE = /^([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)(\[[A-Za-z0-9_,.\- ]+\])?((?:===?|~=|!=|>=|<=|>|<)\s*[A-Za-z0-9_.*+!\-]+(?:\s*,\s*(?:===?|~=|!=|>=|<=|>|<)\s*[A-Za-z0-9_.*+!\-]+)*)?$/;
+
+export function validatePackageSpecifier(spec) {
+  const text = String(spec ?? '').trim();
+  if (!text) return { ok: false, error: 'enter a package name, e.g. requests' };
+  const m = SPECIFIER_RE.exec(text);
+  if (!m) return { ok: false, error: `not a valid pip specifier: ${text.slice(0, 80)}` };
+  return { ok: true, name: m[1] };
+}
+
+/** A bare distribution name for the Remove action. */
+export function validatePackageName(name) {
+  const text = String(name ?? '').trim();
+  if (!/^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/.test(text)) {
+    return { ok: false, error: `not a valid package name: ${text.slice(0, 80)}` };
+  }
+  return { ok: true, name: text };
+}
+
+/** PEP 503 normalisation (for record matching): lowercase, runs of
+    `-_.` collapse to `-`. */
+export function normalizePackageName(name) {
+  return String(name ?? '').toLowerCase().replace(/[-_.]+/g, '-');
+}
+
+/**
+ * List the packages installed in the execution python
+ * (`python -m pip list --format=json`). Returns
+ * [{name, version}] sorted by name (case-insensitive). Throws when
+ * the list itself cannot run.
+ */
+export async function listInstalledPackages(opts = {}) {
+  const pythonCmd = opts.pythonCmd || process.env.NM_PYTHON_CMD || 'python3';
+  const run = opts.runImpl || defaultRun;
+  let stdout;
+  try {
+    ({ stdout } = await run(pythonCmd, ['-m', 'pip', 'list', '--format=json'], { timeoutMs: PIP_LIST_TIMEOUT_MS }));
+  } catch (err) {
+    throw new Error(`could not list installed Python packages: ${err.message}`);
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(String(stdout ?? '').trim());
+  } catch {
+    throw new Error('could not list installed Python packages: unexpected output');
+  }
+  if (!Array.isArray(parsed)) throw new Error('could not list installed Python packages: unexpected output');
+  return parsed
+    .filter((p) => p && typeof p.name === 'string' && p.name)
+    .map((p) => ({ name: p.name, version: String(p.version ?? '') }))
+    .sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
+}
+
+/**
+ * pip-uninstall packages from the running container, one at a time.
+ * Returns per-package `{package, ok, error}` — a failure never
+ * throws. Debian's python3 is externally managed (PEP 668), so the
+ * uninstall needs --break-system-packages, as in pipInstall.
+ */
+export async function pipUninstall(packages, opts = {}) {
+  const pythonCmd = opts.pythonCmd || process.env.NM_PYTHON_CMD || 'python3';
+  const run = opts.runImpl || defaultRun;
+  const results = [];
+  for (const pkg of packages ?? []) {
+    const packageName = typeof pkg === 'string' ? pkg : pkg.package;
+    try {
+      await run(
+        pythonCmd,
+        ['-m', 'pip', 'uninstall', '-y', '--break-system-packages', packageName],
+        { timeoutMs: PIP_UNINSTALL_TIMEOUT_MS },
+      );
+      results.push({ package: packageName, ok: true });
+    } catch (err) {
+      const detail = String(err.stderr || err.stdout || err.message || 'uninstall failed').slice(-500);
+      results.push({ package: packageName, ok: false, error: detail.trim() });
+    }
+  }
+  return results;
+}
+
+/** Remove packages from the durable record (atomic write via tmp +
+    rename). Returns the remaining recorded packages. */
+export async function removeRecordedPackages(dataDir, pkgs) {
+  const existing = await loadRecordedPackages(dataDir);
+  const drop = new Set((pkgs ?? []).map((p) => normalizePackageName(packageBaseName(typeof p === 'string' ? p : p.package) || (typeof p === 'string' ? p : p.package))));
+  const kept = existing.filter((p) => !drop.has(normalizePackageName(packageBaseName(p.package) || p.package)));
+  if (kept.length === existing.length) return existing;
+  const tmp = path.join(dataDir, `${RECORDED_PACKAGES_FILE}.tmp`);
+  await fs.writeFile(tmp, JSON.stringify({ version: 1, packages: kept }, null, 2), 'utf8');
+  await fs.rename(tmp, path.join(dataDir, RECORDED_PACKAGES_FILE));
+  return kept;
+}
+
+/** The distribution name at the head of a specifier
+    (`requests==2.32.0` → `requests`, `requests[socks]` → `requests`).
+    Used to match a recorded entry against an installed package
+    regardless of a version pin. */
+export function packageBaseName(spec) {
+  const m = /^([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)/.exec(String(spec ?? '').trim());
+  return m ? m[1] : '';
+}

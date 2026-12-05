@@ -29,9 +29,16 @@ import {
   MAX_NOTEBOOK_BYTES, MAX_SUPPORT_FILE_BYTES,
 } from './repoIngest.js';
 import {
-  checkImportable, pipInstall, recordInstalledPackages,
-  ensureRecordedPackages,
+  checkImportable, pipInstall, pipUninstall, recordInstalledPackages,
+  removeRecordedPackages, loadRecordedPackages, listInstalledPackages,
+  validatePackageSpecifier, validatePackageName, normalizePackageName,
+  packageBaseName, ensureRecordedPackages,
 } from './pyPackages.js';
+import { loadSettings, saveSettings } from './settings.js';
+import { pyrightClient } from './pyrightClient.js';
+import {
+  createPackageJob, runPackageJob, getPackageJob,
+} from './packageJobs.js';
 import {
   generateAiNote, resolveChapterRange, resolvePageRange, extractChapterSection,
   MAX_AI_NOTE_PROMPT_CHARS, MAX_AI_NOTE_HISTORY_MESSAGES,
@@ -1916,6 +1923,111 @@ app.post('/api/admin/data/sync/log', async (req, res, next) => {
   }
 });
 
+// Admin settings (data/settings.json). Read at request time, so a
+// change takes effect without a restart.
+app.get('/api/admin/settings', async (req, res, next) => {
+  try {
+    res.json(await loadSettings(DATA_DIR));
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/admin/settings', async (req, res, next) => {
+  try {
+    res.json(await saveSettings(DATA_DIR, req.body ?? {}));
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
+});
+
+// Pyright status for the Admin page: which engine is selected, whether
+// the language server is running, its version, the last error, and
+// how many requests fell back to Jedi.
+app.get('/api/admin/pyright-status', async (req, res, next) => {
+  try {
+    const settings = await loadSettings(DATA_DIR);
+    res.json({ engine: settings.completionEngine, ...pyrightClient.getStatus() });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Admin Python packages — the container's ONE Python environment.
+// There is no conda and no per-project kernels; the list is pip list,
+// and the "recorded" flag is the durable part: a recorded package is
+// reinstalled at startup (data/python-packages.json), a plain pip
+// install vanishes on the next `docker compose up -d --build`.
+app.get('/api/admin/packages', async (req, res, next) => {
+  try {
+    const [installed, recorded] = await Promise.all([
+      listInstalledPackages(),
+      loadRecordedPackages(DATA_DIR),
+    ]);
+    const recordedNames = new Set(recorded.map((p) => normalizePackageName(packageBaseName(p.package) || p.package)));
+    res.json({
+      python: process.env.NM_PYTHON_CMD || 'python3',
+      packages: installed.map((p) => ({ ...p, recorded: recordedNames.has(normalizePackageName(p.name)) })),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Install / remove run as background jobs (pip can take minutes for
+// big wheels) — 202 {jobId}, poll GET /api/admin/packages/jobs/:id.
+app.post('/api/admin/packages/install', async (req, res, next) => {
+  try {
+    const specifier = String(req.body?.specifier ?? '').trim();
+    const { ok, name, error } = validatePackageSpecifier(specifier);
+    if (!ok) return res.status(400).json({ error });
+    const job = createPackageJob('install', specifier);
+    runPackageJob(job, async (j) => {
+      j.detail = `Installing ${specifier}…`;
+      const results = await pipInstall([{ package: specifier, importName: name }]);
+      const r = results[0];
+      if (!r?.ok) throw new Error(r?.error || 'install failed');
+      // Record the full specifier (a pin survives rebuilds); drop any
+      // older unversioned entry for the same package first.
+      await removeRecordedPackages(DATA_DIR, [name]);
+      await recordInstalledPackages(DATA_DIR, [{ package: specifier, importName: name }]);
+      j.detail = `Installed ${name}. Recorded — it survives rebuilds.`;
+    });
+    res.status(202).json({ jobId: job.id });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/admin/packages/remove', async (req, res, next) => {
+  try {
+    const { ok, name, error } = validatePackageName(req.body?.package);
+    if (!ok) return res.status(400).json({ error });
+    const job = createPackageJob('remove', name);
+    runPackageJob(job, async (j) => {
+      j.detail = `Removing ${name}…`;
+      const results = await pipUninstall([name]);
+      const r = results[0];
+      if (!r?.ok) throw new Error(r?.error || 'uninstall failed');
+      await removeRecordedPackages(DATA_DIR, [name]);
+      j.detail = `Removed ${name}.`;
+    });
+    res.status(202).json({ jobId: job.id });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/api/admin/packages/jobs/:id', async (req, res, next) => {
+  try {
+    const job = getPackageJob(req.params.id);
+    if (!job) return res.status(404).json({ error: 'unknown job' });
+    res.json(job);
+  } catch (err) {
+    next(err);
+  }
+});
+
 app.get('/api/projects/:slug/notes', async (req, res, next) => {
   try {
     await readProject(req.params.slug);
@@ -3029,13 +3141,38 @@ async function runCommand(cmd, args, cwd, env = {}) {
 
 // ---- Code completion (static analysis — never executes user code) ----
 // POST /api/complete {language, code, line, column} →
-//   {completions: [{name, type, description}]} (≤50).
+//   {completions: [{name, type, description}], engine} (≤50).
 // line is 1-based, column is 0-based chars-before-cursor on that line.
-// Engines: python → Jedi (completeRunner.py), javascript → the
+// Engines: python → Jedi (completeRunner.py, the default) or Pyright
+// (pyrightClient.js, when Admin selects it); javascript → the
 // TypeScript compiler API (jsComplete.js), java → a heuristic
 // declaration parser (javaComplete.js — no real type inference).
 // Completion must never break typing: any engine failure degrades to
-// an empty list (logged) instead of an error status.
+// an empty list (logged) instead of an error status. A failed Pyright
+// request falls back to Jedi for that request (and the fallback is
+// counted in the Pyright status Admin shows).
+async function completePythonJedi(code, line, column) {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'note-mate-complete-'));
+  try {
+    await fsp.writeFile(path.join(dir, 'input.json'), JSON.stringify({ code, line, column }), 'utf8');
+    const runnerPath = fileURLToPath(new URL('./completeRunner.py', import.meta.url));
+    const run = await runCommand('python3', [runnerPath, path.join(dir, 'input.json'), path.join(dir, 'output.json')], dir);
+    let parsed = null;
+    try {
+      parsed = JSON.parse(await fsp.readFile(path.join(dir, 'output.json'), 'utf8'));
+    } catch {
+      parsed = null;
+    }
+    if (!parsed || !Array.isArray(parsed.completions)) {
+      console.error('complete runner failed:', (run.stderr || run.stdout || 'no output').slice(0, 500));
+      return [];
+    }
+    return parsed.completions;
+  } finally {
+    await fsp.rm(dir, { recursive: true, force: true });
+  }
+}
+
 app.post('/api/complete', async (req, res, next) => {
   try {
     const { language, code, line, column } = req.body ?? {};
@@ -3073,25 +3210,19 @@ app.post('/api/complete', async (req, res, next) => {
       }
     }
 
-    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'note-mate-complete-'));
-    try {
-      await fsp.writeFile(path.join(dir, 'input.json'), JSON.stringify({ code, line, column }), 'utf8');
-      const runnerPath = fileURLToPath(new URL('./completeRunner.py', import.meta.url));
-      const run = await runCommand('python3', [runnerPath, path.join(dir, 'input.json'), path.join(dir, 'output.json')], dir);
-      let parsed = null;
+    // Python: the engine comes from Admin settings (Jedi default,
+    // read per request so a change takes effect without a restart).
+    const settings = await loadSettings(DATA_DIR);
+    if (settings.completionEngine === 'pyright') {
       try {
-        parsed = JSON.parse(await fsp.readFile(path.join(dir, 'output.json'), 'utf8'));
-      } catch {
-        parsed = null;
+        const completions = await pyrightClient.complete(code, line, column);
+        return res.json({ completions, engine: 'pyright' });
+      } catch (err) {
+        console.error('complete pyright failed, falling back to Jedi:', String((err && err.message) || err).slice(0, 500));
+        pyrightClient.noteFallback();
       }
-      if (!parsed || !Array.isArray(parsed.completions)) {
-        console.error('complete runner failed:', (run.stderr || run.stdout || 'no output').slice(0, 500));
-        return res.json({ completions: [] });
-      }
-      return res.json({ completions: parsed.completions });
-    } finally {
-      await fsp.rm(dir, { recursive: true, force: true });
     }
+    return res.json({ completions: await completePythonJedi(code, line, column), engine: 'jedi' });
   } catch (err) {
     next(err);
   }
