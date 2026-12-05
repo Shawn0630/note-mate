@@ -9277,12 +9277,12 @@ function aiThread() {
   return state.aiThreads[key];
 }
 
-/* The AI panel lives in the right column's Ask AI tab. Head: just a
-   close × that hides the column — the tab row is gone (the right
-   activity bar is the only tab switcher now; its active icon shows
-   which tab is open). Body: #ai-panel, rendered by renderAiPanel.
-   Visibility is renderRightColumn's job — this only builds the
-   content. */
+/* The AI panel lives in the right column's Ask AI tab. No head row:
+   the tab row is gone (the right activity bar is the only tab
+   switcher now; its active icon shows which tab is open) and the ✕
+   close button lives at the end of the Model row. Body: #ai-panel,
+   rendered by renderAiPanel. Visibility is renderRightColumn's job
+   — this only builds the content. */
 // Trash icon for the per-tab Clear session button in the Model row
 // (one button per tab; only the active tab's is shown).
 const CLEAR_SESSION_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2M6.5 7l1 13h9l1-13M10 11v6M14 11v6"/></svg>';
@@ -9292,15 +9292,13 @@ function renderAiColumn() {
   if (col.dataset.built !== '1') {
     col.dataset.built = '1';
     col.innerHTML = `
-      <div class="ai-column-head">
-        <button type="button" id="ai-close" title="Close the AI panel (back to Notetaking)">✕</button>
-      </div>
       <div class="ai-model-row">
         <label>Model <select id="ai-model" aria-label="AI model"></select></label>
         ${popoutButtonHtml('ai')}
         <button type="button" id="ai-clear" class="ai-clear-icon" title="Clear session">${CLEAR_SESSION_ICON}</button>
         <button type="button" id="ai-code-clear" class="ai-clear-icon" title="Clear session">${CLEAR_SESSION_ICON}</button>
         <button type="button" id="ai-md-clear" class="ai-clear-icon" title="Clear session">${CLEAR_SESSION_ICON}</button>
+        <button type="button" id="ai-close" title="Close the AI panel (back to Notetaking)">✕</button>
       </div>
       <div class="ai-column-body" id="ai-panel"></div>`;
     $('#ai-close', col).addEventListener('click', () => toggleAiPanel());

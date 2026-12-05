@@ -1446,16 +1446,8 @@ input[type="text"].note-tab-input {
   min-height: 0;
   overflow: hidden;
 }
-.ai-column-head {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 8px;
-  padding: 8px 10px;
-  border-bottom: 1px solid var(--line);
-  flex: none;
-}
-#ai-close { border: none; background: transparent; font-size: 16px; padding: 4px 8px; color: var(--ink-soft); }
+#ai-close { flex: none; border: none; background: transparent; font-size: 16px; padding: 4px 8px; color: var(--ink-soft); cursor: pointer; border-radius: 6px; }
+#ai-close:hover { background: rgba(138, 90, 43, .1); color: var(--ink); }
 .ai-column-body {
   flex: 1;
   min-height: 0;
