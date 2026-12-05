@@ -372,14 +372,15 @@ h1, h2, h3, .serif { font-family: Georgia, "Times New Roman", serif; }
 
 /* ---------- Reader layout ---------- */
 
-/* Seven columns: nav | divider | reading | divider | notebook | divider |
-   right-column (one tabbed column hosting Files and Ask AI). Column
-   widths are set inline by applyReaderLayout (a hidden pane or divider
-   is 0); the CSS only pins each pane to its column. AV scale: the reader
-   chrome is 13px so the reading / note space gets the room. */
+/* Nine columns: left activity bar | nav | divider | reading | divider |
+   notebook | divider | right-column | right activity bar (one column
+   hosting Files and Ask AI). Column widths are set inline by
+   applyReaderLayout (a hidden pane or divider is 0); the CSS only pins
+   each pane to its column. AV scale: the reader chrome is 13px so the
+   reading / note space gets the room. */
 .reader {
   display: grid;
-  grid-template-columns: 248px 7px minmax(0, 1fr) 7px minmax(0, 1fr) 7px 0;
+  grid-template-columns: 48px 248px 7px minmax(0, 1fr) 7px minmax(0, 1fr) 7px 0 48px;
   grid-template-rows: auto minmax(0, 1fr);
   gap: 0;
   height: calc(100vh - 118px);
@@ -395,18 +396,91 @@ h1, h2, h3, .serif { font-family: Georgia, "Times New Roman", serif; }
    with display:none drops it from auto-placement and the next pane slides
    into the wrong column. The topbar spans 1 / -1 in row 1. The AI and
    Files panes are flex children of the right column, not grid items. */
-.reader .chapter-panel { grid-column: 1; grid-row: 2; }
-.reader .reading-pane { grid-column: 3; grid-row: 2; }
-.reader .notebook-pane { grid-column: 5; grid-row: 2; }
-.reader .right-column { grid-column: 7; grid-row: 2; }
-#divider-nav { grid-column: 2; grid-row: 2; }
-#divider-reading { grid-column: 4; grid-row: 2; }
-#divider-right { grid-column: 6; grid-row: 2; }
+.reader .chapter-panel { grid-column: 2; grid-row: 2; }
+.reader .reading-pane { grid-column: 4; grid-row: 2; }
+.reader .notebook-pane { grid-column: 6; grid-row: 2; }
+.reader .right-column { grid-column: 8; grid-row: 2; }
+#divider-nav { grid-column: 3; grid-row: 2; }
+#divider-reading { grid-column: 5; grid-row: 2; }
+#divider-right { grid-column: 7; grid-row: 2; }
 
-/* Right column: tab bar (Files / Ask AI) + one body. The bodies are
-   flex children that fill the column; only the active tab's body (or
-   its window-popout placeholder) is displayed. The column carries the
-   left border the AI/Files panes used to carry as grid items. */
+/* Activity bars (LeetCode / VS Code style): permanent 48px icon strips
+   at the reader's far edges — Chapters left, Files + AI tabs right.
+   Icons only; the name shows as a hover tooltip. Muted when idle,
+   accent when active; a dot marks a pane that popped out. The bars are
+   fixed-width chrome, not draggable; the dividers stay where they are. */
+.activity-bar {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 10px 0;
+  background: var(--paper-dim);
+  min-width: 0;
+  min-height: 0;
+  overflow: visible;
+  z-index: 5;
+}
+.activity-bar-left { grid-column: 1; grid-row: 2; border-right: 1px solid var(--line); }
+.activity-bar-right { grid-column: 9; grid-row: 2; border-left: 1px solid var(--line); }
+.activity-btn {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 48px;
+  height: 48px;
+  flex: none;
+  border: none;
+  background: transparent;
+  color: var(--ink-faint);
+  cursor: pointer;
+  padding: 0;
+}
+.activity-btn svg { width: 22px; height: 22px; }
+.activity-btn:hover { color: var(--ink); background: rgba(138, 90, 43, .08); }
+.activity-btn.active { color: var(--accent); }
+.activity-bar-left .activity-btn.active { box-shadow: inset 2px 0 0 var(--accent); }
+.activity-bar-right .activity-btn.active { box-shadow: inset -2px 0 0 var(--accent); }
+.activity-btn .activity-dot {
+  position: absolute;
+  top: 8px;
+  right: 9px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  display: none;
+}
+.activity-btn.popped .activity-dot { display: block; }
+/* Hover tooltip: the icon's name, floating beside the bar. */
+.activity-btn::after {
+  content: attr(data-label);
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  white-space: nowrap;
+  background: var(--wood-dark);
+  color: #f3e7d3;
+  font-size: 12.5px;
+  padding: 4px 9px;
+  border-radius: 6px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity .12s;
+  z-index: 50;
+}
+.activity-bar-left .activity-btn::after { left: calc(100% + 8px); }
+.activity-bar-right .activity-btn::after { right: calc(100% + 8px); }
+.activity-btn:hover::after,
+.activity-btn:focus-visible::after { opacity: 1; }
+
+/* Right column: one body, switched by the right activity bar. The
+   bodies are flex children that fill the column; only the active tab's
+   body (or its window-popout placeholder) is displayed. The column
+   carries the left border the AI/Files panes used to carry as grid
+   items. */
 .right-column {
   display: flex;
   flex-direction: column;
@@ -416,23 +490,6 @@ h1, h2, h3, .serif { font-family: Georgia, "Times New Roman", serif; }
   min-height: 0;
   overflow: hidden;
 }
-.right-tabs {
-  display: flex;
-  gap: 4px;
-  padding: 8px 10px;
-  border-bottom: 1px solid var(--line);
-  flex: none;
-}
-.right-tab {
-  border: 1px solid transparent;
-  background: transparent;
-  border-radius: 7px;
-  padding: 6px 12px;
-  font-size: 13.5px;
-  color: var(--ink-soft);
-  white-space: nowrap;
-}
-.right-tab.active { background: var(--accent-soft); color: var(--ink); font-weight: 700; }
 .right-body {
   display: flex;
   flex-direction: column;
@@ -505,7 +562,6 @@ body.reader-open .reader {
 }
 .topbar button:hover { background: rgba(255, 255, 255, .22); }
 .topbar button[aria-pressed="true"] { background: rgba(255, 255, 255, .3); }
-#ai-toggle-top.active { background: rgba(255, 255, 255, .3); font-weight: 700; }
 /* Screenshot split button in the reader top bar: main button + chevron, joined. */
 .topbar-split { display: inline-flex; }
 .topbar-split button:first-child { border-radius: 7px 0 0 7px; }
@@ -1982,8 +2038,8 @@ body.reader-open.popout-window .reader { height: calc(100vh - 34px); }
 body.popout-window .reader .topbar { display: none; }
 body.popout-window [data-popout] { display: none; }
 body.popout-window #ai-close { display: none; }
-/* A pop-out window shows one pane only — no switching to the other tab. */
-body.popout-window .right-tabs { display: none; }
+/* A pop-out window shows one pane only — the activity bars hide with it. */
+body.popout-window .activity-bar { display: none; }
 
 /* The "ask each time" menu: two full-width choices. */
 .popout-menu button {

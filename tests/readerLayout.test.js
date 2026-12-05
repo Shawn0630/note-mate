@@ -36,48 +36,55 @@ test('splitReadingNotebook: drag clamps each side to its minimum', () => {
   assert.deepEqual(s, { readingFr: 0.5, notebookFr: 0.5 });
 });
 
-test('gridTemplate: 7 columns, hidden panes and dividers collapse to 0', () => {
+test('gridTemplate: 9 columns (activity bars at both edges), hidden panes and dividers collapse to 0', () => {
   const notetaking = gridTemplate(
     { nav: false, reading: true, notebook: true, right: false },
     { ...PANE_DEFAULTS },
   );
-  assert.equal(notetaking, '0px 0px minmax(0, 0.5fr) 7px minmax(0, 0.5fr) 0px 0px');
+  assert.equal(notetaking, '48px 0px 0px minmax(0, 0.5fr) 7px minmax(0, 0.5fr) 0px 0px 48px');
   // Reading: the single reading track takes the full width (1fr — a lone
   // 0.5fr track would only take half the container, see gridTemplate).
   const reading = gridTemplate(
     { nav: false, reading: true, notebook: false, right: false },
     { ...PANE_DEFAULTS },
   );
-  assert.equal(reading, '0px 0px minmax(0, 1fr) 0px 0px 0px 0px');
+  assert.equal(reading, '48px 0px 0px minmax(0, 1fr) 0px 0px 0px 0px 48px');
   // Navigation: nav + reading alone also gives reading the full remainder.
   const navigation = gridTemplate(
     { nav: true, reading: true, notebook: false, right: false },
     { ...PANE_DEFAULTS },
   );
-  assert.equal(navigation, '248px 7px minmax(0, 1fr) 0px 0px 0px 0px');
+  assert.equal(navigation, '48px 248px 7px minmax(0, 1fr) 0px 0px 0px 0px 48px');
   const ai = gridTemplate(
     { nav: false, reading: true, notebook: true, right: true },
     { nav: 248, readingFr: 0.6, notebookFr: 0.4, right: 340 },
   );
-  assert.equal(ai, '0px 0px minmax(0, 0.6fr) 7px minmax(0, 0.4fr) 7px 340px');
+  assert.equal(ai, '48px 0px 0px minmax(0, 0.6fr) 7px minmax(0, 0.4fr) 7px 340px 48px');
   const nav = gridTemplate(
     { nav: true, reading: true, notebook: false, right: false },
     { nav: 200, readingFr: 0.5, notebookFr: 0.5, right: 340 },
   );
-  assert.equal(nav, '200px 7px minmax(0, 1fr) 0px 0px 0px 0px');
+  assert.equal(nav, '48px 200px 7px minmax(0, 1fr) 0px 0px 0px 0px 48px');
   // Reading hidden but notebook shown: no divider between nav and notebook.
   const noRead = gridTemplate(
     { nav: true, reading: false, notebook: true, right: false },
     { ...PANE_DEFAULTS },
   );
-  assert.equal(noRead, '248px 0px 0px 0px minmax(0, 1fr) 0px 0px');
+  assert.equal(noRead, '48px 248px 0px 0px 0px minmax(0, 1fr) 0px 0px 48px');
   // Right column with the notebook off: reading takes 1fr, the column
   // still sits at the right edge (no divider — the notebook is gone).
   const rightNoNotebook = gridTemplate(
     { nav: false, reading: true, notebook: false, right: true },
     { ...PANE_DEFAULTS },
   );
-  assert.equal(rightNoNotebook, '0px 0px minmax(0, 1fr) 0px 0px 0px 340px');
+  assert.equal(rightNoNotebook, '48px 0px 0px minmax(0, 1fr) 0px 0px 0px 340px 48px');
+  // A pop-out window hides the activity bars: both bar tracks collapse.
+  const popout = gridTemplate(
+    { nav: false, reading: true, notebook: true, right: false },
+    { ...PANE_DEFAULTS },
+    { bars: false },
+  );
+  assert.equal(popout, '0px 0px 0px minmax(0, 0.5fr) 7px minmax(0, 0.5fr) 0px 0px 0px');
 });
 
 test('matchPreset: exact matches only, else null', () => {

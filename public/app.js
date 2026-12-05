@@ -278,11 +278,12 @@ const state = {
   pdfPages: [],         // [{num, top}] measured offsets in the pdf container
   pdfContainer: null,
   // Reader layout (AV-style, 2026-11-11): four grid panes — chapters nav,
-  // reading, working (notebook), right column — in a 7-column grid with
-  // draggable dividers between them. `panels` is which grid panes are
-  // visible; `rightTab` is which tab the right column shows ('ai' |
-  // 'files', default 'ai'). `layoutMode` is the matching preset name
-  // ('reading' | 'navigation' | 'notetaking' | 'ai') or 'custom'
+  // reading, working (notebook), right column — in a 9-column grid with
+  // draggable dividers between them, plus a 48px activity bar at each
+  // far edge (Chapters left; Files + AI tabs right). `panels` is which
+  // grid panes are visible; `rightTab` is which tab the right column
+  // shows ('ai' | 'files', default 'ai'). `layoutMode` is the matching
+  // preset name ('reading' | 'navigation' | 'notetaking' | 'ai') or 'custom'
   // when the Panels checklist diverges from every preset. Widths persist
   // per project in localStorage (see loadReaderLayout / saveReaderLayout);
   // the reading/notebook split is fractions of their combined width.
@@ -2415,8 +2416,6 @@ function renderReaderShell() {
     <div class="reader" id="reader">
       <header class="topbar">
         <a class="back-link" href="#/">‹ Shelf</a>
-        <button type="button" id="chapter-toggle" aria-pressed="${state.panels.nav ? 'true' : 'false'}"
-                title="Show or hide the chapter panel">Chapters</button>
         <h1>${esc(p.title || 'Untitled')}</h1>
         <button type="button" id="manage-top" title="Manage this project — sources, notes, export">Manage</button>
         <button type="button" id="layout-menu-btn" title="Layout — presets and panels">▦ Layout</button>
@@ -2424,14 +2423,11 @@ function renderReaderShell() {
         <span class="topbar-split">
           <button type="button" id="screenshot-top" title="Drag to select a region of the page to capture">Screenshot</button><button type="button" id="screenshot-top-chevron" class="topbar-chevron" title="Choose an image file from disk" aria-label="Screenshot options">▾</button>
         </span>
-        <button type="button" id="ai-toggle-top" class="${state.panels.right && state.rightTab === 'ai' ? 'active' : ''}"
-                title="Ask the AI — opens the AI panel">✨ Ask AI</button>
         <button type="button" id="admin-top" title="Admin — AI call log, data export/import, sync">Admin</button>
-        <button type="button" id="files-toggle" aria-pressed="${state.panels.right && state.rightTab === 'files' ? 'true' : 'false'}"
-                title="Show or hide the files panel">Files</button>
         <button type="button" id="theme-toggle-top" class="theme-toggle"
                 title="Switch to dark theme" aria-label="Switch to dark theme">🌙</button>
       </header>
+      <nav class="activity-bar activity-bar-left" id="activity-bar-left" aria-label="Activity bar" style="grid-column: 1; grid-row: 2"></nav>
       <aside class="chapter-panel" id="chapter-panel" aria-label="Chapters"></aside>
       <div class="reader-divider" id="divider-nav" data-divider="nav" title="Drag to resize the chapter panel" aria-hidden="true"></div>
       <section class="reading-pane" id="reading-pane" aria-label="Reading pane"></section>
@@ -2439,16 +2435,13 @@ function renderReaderShell() {
       <aside class="notebook-pane" id="notebook-pane" aria-label="Notebook"></aside>
       <div class="reader-divider" id="divider-right" data-divider="right" title="Drag to resize the right column" aria-hidden="true"></div>
       <aside class="right-column" id="right-column" aria-label="Right column">
-        <div class="right-tabs" role="tablist" aria-label="Right column">
-          <button type="button" class="right-tab" data-right-tab="files" role="tab">Files</button>
-          <button type="button" class="right-tab" data-right-tab="ai" role="tab">Ask AI</button>
-        </div>
         <div class="right-body" id="right-body">
           <aside class="ai-column" id="ai-column" aria-label="AI panel"></aside>
           <aside class="files-aside" id="files-aside" aria-label="Files panel"></aside>
           <div class="right-placeholder popout-placeholder" id="right-placeholder" style="display: none"></div>
         </div>
       </aside>
+      <nav class="activity-bar activity-bar-right" id="activity-bar-right" aria-label="Activity bar" style="grid-column: 9; grid-row: 2"></nav>
     </div>`;
 
   const switcherEl = $('#source-switcher', view);
@@ -2468,19 +2461,10 @@ function renderReaderShell() {
   $('#screenshot-top-chevron', view).addEventListener('click', (e) => {
     openScreenshotMenu(e.currentTarget, () => activeMdEditor());
   });
-  $('#ai-toggle-top', view).addEventListener('click', toggleAiPanel);
   $('#admin-top', view).addEventListener('click', () => { location.hash = '#/admin'; });
   $('#theme-toggle-top', view).addEventListener('click', toggleTheme);
   syncThemeToggle();
-  $('#chapter-toggle', view).addEventListener('click', () => {
-    updatePanels({ ...state.panels, nav: !state.panels.nav });
-  });
-  $('#files-toggle', view).addEventListener('click', () => {
-    toggleFilesPanel();
-  });
-  $$('.right-tab', view).forEach((btn) => {
-    btn.addEventListener('click', () => setRightTab(btn.dataset.rightTab));
-  });
+  renderActivityBars();
   bindDivider($('#divider-nav', view), 'nav');
   bindDivider($('#divider-reading', view), 'reading');
   bindDivider($('#divider-right', view), 'right');
@@ -2829,18 +2813,20 @@ async function openReaderSource(sourceId) {
   }
 }
 
-/* Apply the current panels + widths to the reader grid: the 7-column
-   template, which panes are visible, which dividers are live, the
-   Chapters button's pressed state, and the ✨ Ask AI toggle. A layout
-   change re-measures the PDF pages (the containers change width) and
-   re-fits the viewers at the new width. */
+/* Apply the current panels + widths to the reader grid: the 9-column
+   template, which panes are visible, which dividers are live, and the
+   activity bars' active states. A layout change re-measures the PDF
+   pages (the containers change width) and re-fits the viewers at the
+   new width. */
 function applyReaderLayout({ save = true } = {}) {
   const reader = $('#reader', view);
   if (!reader) return;
   // A floating pane or one in a separate window occupies no grid track,
   // though it is still "on" — its toggle and checklist stay checked.
+  // A pop-out window hides the activity bars (its grid tracks collapse
+  // to 0) — it shows one pane only.
   const eff = effectivePanels(state.panels, state.floating, state.windowPopouts);
-  reader.style.gridTemplateColumns = gridTemplate(eff, state.widths);
+  reader.style.gridTemplateColumns = gridTemplate(eff, state.widths, { bars: !state.popoutPane });
   const show = (sel, visible) => {
     const el = $(sel, view);
     if (el) el.style.display = visible ? '' : 'none';
@@ -2854,16 +2840,16 @@ function applyReaderLayout({ save = true } = {}) {
   renderRightColumn();
   // The right column's grid placement must not depend on the stylesheet:
   // a browser holding a cached pre-restructure styles.css has no
-  // `.reader .right-column { grid-column: 7 }` rule, so the column
+  // `.reader .right-column { grid-column: 8 }` rule, so the column
   // auto-placed into the 0px nav track — the toggle flipped state
   // (aria-pressed, 340px track) but the column stayed invisible and the
-  // tabs with it. Inline placement keeps it in column 7 whatever CSS is
+  // tabs with it. Inline placement keeps it in column 8 whatever CSS is
   // cached; the other panes keep their stylesheet rules, which predate
-  // the 7-column grid.
+  // the 9-column grid.
   const rightCol = $('#right-column', view);
-  if (rightCol) { rightCol.style.gridColumn = '7'; rightCol.style.gridRow = '2'; }
+  if (rightCol) { rightCol.style.gridColumn = '8'; rightCol.style.gridRow = '2'; }
   const rightDivider = document.getElementById('divider-right');
-  if (rightDivider) { rightDivider.style.gridColumn = '6'; rightDivider.style.gridRow = '2'; }
+  if (rightDivider) { rightDivider.style.gridColumn = '7'; rightDivider.style.gridRow = '2'; }
   // Cell editors measure 0 while hidden; re-fit them the moment the
   // working pane comes back into view (preset / panel toggle).
   if (state.panels.notebook && notebookWasHidden) {
@@ -2882,12 +2868,7 @@ function applyReaderLayout({ save = true } = {}) {
     if (el) el.style.display = visible ? '' : 'none';
   });
   renderWindowPopoutPlaceholders();
-  const chBtn = $('#chapter-toggle', view);
-  if (chBtn) chBtn.setAttribute('aria-pressed', state.panels.nav ? 'true' : 'false');
-  const filesBtn = $('#files-toggle', view);
-  if (filesBtn) filesBtn.setAttribute('aria-pressed', state.panels.right && state.rightTab === 'files' ? 'true' : 'false');
-  const aiTop = $('#ai-toggle-top', view);
-  if (aiTop) aiTop.classList.toggle('active', state.panels.right && state.rightTab === 'ai');
+  syncActivityBars();
   if (state.pdfDoc) measurePdfPages();
   if (state.deckDoc) measureDeckPages();
   renderAiColumn();
@@ -2896,8 +2877,8 @@ function applyReaderLayout({ save = true } = {}) {
   if (save) saveReaderLayout();
 }
 
-/* The right column (LeetCode-style): one tabbed column hosting Files
-   and Ask AI. The tab bar switches the body; a tab whose pane left the
+/* The right column (LeetCode-style): one column hosting Files and Ask
+   AI, switched by the right activity bar. A tab whose pane left the
    column shows its placeholder instead — a window-popped tab shows
    "Opened in a new window" + Bring back, a floating tab falls back to
    the other tab (float/dock switch the tab explicitly, so this is only
@@ -2913,9 +2894,6 @@ function renderRightColumn() {
   if (tab === 'ai' && state.floating.ai && !state.floating.files) tab = 'files';
   if (tab === 'files' && state.floating.files && !state.floating.ai) tab = 'ai';
   state.rightTab = tab;
-  $$('.right-tab', col).forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.rightTab === tab);
-  });
   const aiBody = $('#ai-column', view);
   const filesBody = $('#files-aside', view);
   const ph = $('#right-placeholder', view);
@@ -3350,12 +3328,104 @@ function toggleFilesPanel() {
   }
 }
 
-/* Switch the right column's tab (Files / Ask AI). No-op in a pop-out
-   window — that window shows one pane only. */
-function setRightTab(tab) {
-  if (state.popoutPane) return;
-  state.rightTab = tab === 'files' ? 'files' : 'ai';
-  applyReaderLayout();
+/* An AI icon in the right activity bar: open the right column on the
+   AI panel with that AI tab active; clicking the already-active one
+   collapses the column (same toggle as the Files icon). */
+function openAiTab(tab) {
+  const t = tab === 'code' || tab === 'markdown' ? tab : 'note';
+  if (state.panels.right && state.rightTab === 'ai' && state.aiTab === t) {
+    updatePanels({ ...state.panels, right: false });
+    return;
+  }
+  state.aiTab = t;
+  state.rightTab = 'ai';
+  updatePanels({ ...state.panels, notebook: true, right: true });
+}
+
+/* ---------------- activity bars (LeetCode-style) ---------------- */
+
+// Narrow permanent icon strips at the reader's far edges: Chapters on
+// the left, Files + the three AI tabs on the right. Icons only — the
+// name shows as a hover tooltip (data-label). Clicking an icon opens
+// its panel; clicking the active one collapses the column (VS Code
+// behaviour). The item lists are the extension point: a future bar item
+// is one entry here, with its own active/popped rules.
+const ACTIVITY_ICONS = {
+  chapters: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M9 6h11M9 12h11M9 18h11"/><circle cx="4.5" cy="6" r="1.1" fill="currentColor" stroke="none"/><circle cx="4.5" cy="12" r="1.1" fill="currentColor" stroke="none"/><circle cx="4.5" cy="18" r="1.1" fill="currentColor" stroke="none"/></svg>',
+  files: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
+  code: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 6 3 12l5 6M16 6l5 6-5 6"/></svg>',
+  note: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 3l1.9 5.6 5.6 1.4-5.6 1.9L12 17.5l-1.9-5.6L4.5 10l5.6-1.4z"/><path d="M18.5 15.5l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8z"/></svg>',
+  markdown: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.83 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5z"/></svg>',
+};
+
+const LEFT_ACTIVITY_ITEMS = [
+  {
+    id: 'nav', label: 'Chapters', icon: ACTIVITY_ICONS.chapters,
+    isActive: () => !!state.panels.nav,
+    isPopped: () => !!(state.floating.nav || state.windowPopouts.nav),
+    onClick: () => updatePanels({ ...state.panels, nav: !state.panels.nav }),
+  },
+];
+
+const RIGHT_ACTIVITY_ITEMS = [
+  {
+    id: 'files', label: 'Files', icon: ACTIVITY_ICONS.files,
+    isActive: () => !!state.panels.right && state.rightTab === 'files',
+    isPopped: () => !!(state.floating.files || state.windowPopouts.files),
+    onClick: () => toggleFilesPanel(),
+  },
+  {
+    id: 'ai-code', label: 'Code AI', icon: ACTIVITY_ICONS.code,
+    isActive: () => !!state.panels.right && state.rightTab === 'ai' && state.aiTab === 'code',
+    isPopped: () => !!(state.floating.ai || state.windowPopouts.ai),
+    onClick: () => openAiTab('code'),
+  },
+  {
+    id: 'ai-note', label: 'Note AI', icon: ACTIVITY_ICONS.note,
+    isActive: () => !!state.panels.right && state.rightTab === 'ai' && state.aiTab === 'note',
+    isPopped: () => !!(state.floating.ai || state.windowPopouts.ai),
+    onClick: () => openAiTab('note'),
+  },
+  {
+    id: 'ai-md', label: 'Markdown AI', icon: ACTIVITY_ICONS.markdown,
+    isActive: () => !!state.panels.right && state.rightTab === 'ai' && state.aiTab === 'markdown',
+    isPopped: () => !!(state.floating.ai || state.windowPopouts.ai),
+    onClick: () => openAiTab('markdown'),
+  },
+];
+
+function activityButtonHtml(item) {
+  return `<button type="button" class="activity-btn" data-activity="${item.id}"
+    data-label="${esc(item.label)}" aria-label="${esc(item.label)}" aria-pressed="false"
+    >${item.icon}<span class="activity-dot" aria-hidden="true"></span></button>`;
+}
+
+/* Build the two bars once per reader shell (their innerHTML is never
+   rebuilt by pane renders, so one wiring survives). Active states and
+   popped dots are synced by syncActivityBars on every layout change. */
+function renderActivityBars() {
+  const left = $('#activity-bar-left', view);
+  const right = $('#activity-bar-right', view);
+  if (left) left.innerHTML = LEFT_ACTIVITY_ITEMS.map(activityButtonHtml).join('');
+  if (right) right.innerHTML = RIGHT_ACTIVITY_ITEMS.map(activityButtonHtml).join('');
+  $$('.activity-btn', view).forEach((btn) => {
+    const item = [...LEFT_ACTIVITY_ITEMS, ...RIGHT_ACTIVITY_ITEMS]
+      .find((i) => i.id === btn.dataset.activity);
+    if (item) btn.addEventListener('click', item.onClick);
+  });
+  syncActivityBars();
+}
+
+function syncActivityBars() {
+  $$('.activity-btn', view).forEach((btn) => {
+    const item = [...LEFT_ACTIVITY_ITEMS, ...RIGHT_ACTIVITY_ITEMS]
+      .find((i) => i.id === btn.dataset.activity);
+    if (!item) return;
+    const active = !!item.isActive();
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    btn.classList.toggle('popped', !!item.isPopped());
+  });
 }
 
 /* Draggable divider (AV ResizableContainer pattern, without the docking

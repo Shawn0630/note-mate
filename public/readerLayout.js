@@ -1,16 +1,19 @@
 // Reader layout math — pure, no DOM. Imported by public/app.js and
 // unit-tested in tests/readerLayout.test.js.
 //
-// The reader is a 7-column grid: nav | divider | reading | divider |
-// notebook | divider | right-column. The right column is ONE tabbed
-// column hosting both Files and Ask AI (LeetCode-style: chapters left,
-// reading + notebook centre, files/AI right). Panes are shown/hidden
-// per layout preset (or individually via the Layout menu's Panels
-// checklist); widths are per-project, persisted in localStorage, and
-// survive mode switches. Reading/notebook share the middle as fractions
-// of their combined width (50/50 default); nav and the right column are
-// fixed pixel widths. Zoom is a multiplier on the width-fitting PDF
-// scale (1 = fit width).
+// The reader is a 9-column grid: left activity bar | nav | divider |
+// reading | divider | notebook | divider | right-column | right
+// activity bar. The bars are permanent chrome (48px, not part of the
+// presets, not draggable) — in a pop-out window they hide and their
+// tracks collapse to 0. The right column is ONE tabbed column hosting
+// both Files and Ask AI (LeetCode-style: chapters left, reading +
+// notebook centre, files/AI right). Panes are shown/hidden per layout
+// preset (or individually via the Layout menu's Panels checklist);
+// widths are per-project, persisted in localStorage, and survive mode
+// switches. Reading/notebook share the middle as fractions of their
+// combined width (50/50 default); nav and the right column are fixed
+// pixel widths. Zoom is a multiplier on the width-fitting PDF scale
+// (1 = fit width).
 //
 // The five pop-out panes (nav / reading / notebook / ai / files) are
 // LOGICAL panes, not grid tracks: ai and files are tabs inside the
@@ -27,6 +30,9 @@
 //   is remembered in localStorage and sent with every AI request.
 
 export const DIVIDER_PX = 7;
+
+/** Fixed width of the two activity bars (LeetCode-style icon strips). */
+export const ACTIVITY_BAR_PX = 48;
 
 export const PANE_MIN = {
   nav: 180,
@@ -91,17 +97,17 @@ export const PANEL_TITLES = {
   files: 'Files panel',
 };
 
-/** The five pop-out panes, and each GRID track's column in the 7-column
-   grid (the placeholder for a pane open in a separate window sits
-   there — nav / reading / notebook only; ai and files leave their
+/** The five pop-out panes, and each GRID track's column in the
+   9-column grid (the placeholder for a pane open in a separate window
+   sits there — nav / reading / notebook only; ai and files leave their
    placeholder inside the right column, as the popped tab's body). */
 export const POPOUT_PANES = ['nav', 'reading', 'notebook', 'ai', 'files'];
 
 export const PANE_GRID_COLUMN = {
-  nav: 1,
-  reading: 3,
-  notebook: 5,
-  right: 7,
+  nav: 2,
+  reading: 4,
+  notebook: 6,
+  right: 8,
 };
 
 /** Pop-out modes: floating = in-app floating window (default), window =
@@ -244,13 +250,16 @@ export function splitReadingNotebook(readingPx, totalPx) {
 }
 
 /**
- * The reader's 7-column grid template for the given panels + widths.
+ * The reader's 9-column grid template for the given panels + widths.
  * Hidden panes and their adjacent dividers collapse to 0. The right
- * column is the rightmost track, after the working pane.
+ * column is the second-to-last track, before the right activity bar.
+ * The bars are permanent chrome, so both bar tracks are 48px unless
+ * `opts.bars === false` (a pop-out window hides the bars entirely).
  */
-export function gridTemplate(panels, widths) {
+export function gridTemplate(panels, widths, opts = {}) {
   const w = { ...PANE_DEFAULTS, ...(widths || {}) };
   const p = { nav: false, reading: true, notebook: true, right: false, ...(panels || {}) };
+  const bar = opts.bars === false ? '0px' : `${ACTIVITY_BAR_PX}px`;
   const nav = p.nav ? `${clampNavWidth(w.nav)}px` : '0px';
   const d1 = p.nav && p.reading ? `${DIVIDER_PX}px` : '0px';
   // fr tracks only fill the container when their factors sum to >= 1, so a
@@ -263,7 +272,7 @@ export function gridTemplate(panels, widths) {
   const notebook = p.notebook ? `minmax(0, ${notebookFr}fr)` : '0px';
   const d3 = p.notebook && p.right ? `${DIVIDER_PX}px` : '0px';
   const right = p.right ? `${clampRightWidth(w.right)}px` : '0px';
-  return `${nav} ${d1} ${reading} ${d2} ${notebook} ${d3} ${right}`;
+  return `${bar} ${nav} ${d1} ${reading} ${d2} ${notebook} ${d3} ${right} ${bar}`;
 }
 
 /** Sanitize a stored widths object (bad values fall back to defaults).
