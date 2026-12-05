@@ -1496,6 +1496,10 @@ input[type="text"].note-tab-input {
 }
 .ai-status { font-size: 12.5px; color: var(--ink-faint); margin-top: 6px; min-height: 16px; }
 .ai-status.error { color: var(--bad); }
+/* Over-long prompt escape hatches: the two buttons under the 2000-char
+   error in the status area (Clear session / Compact & send). */
+.ai-overlong-actions { display: flex; gap: 8px; margin-top: 8px; }
+.ai-overlong-actions button { font-size: 12.5px; padding: 4px 10px; }
 
 /* ---------------- export cells to Markdown ---------------- */
 .nb-export-check {

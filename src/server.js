@@ -43,6 +43,9 @@ import {
 import {
   generateAiMd, MAX_AI_MD_PROMPT_CHARS, MAX_AI_MD_CELLS_CHARS,
 } from './aiMarkdown.js';
+import {
+  buildCompactPrompt, MAX_AI_COMPACT_INPUT_CHARS,
+} from './aiCompact.js';
 import { cellsToMarkdown, notebookToMarkdown } from './cellExport.js';
 import {
   isChapterFile, chapterFileNumber, splitSections, sectionHasContent,
@@ -2710,6 +2713,58 @@ app.post('/api/projects/:slug/ai-markdown', async (req, res, next) => {
       throw err;
     }
     res.json({ markdown, chapter: ctx.range, source: ctx.sourceId, page: ctx.page, contextChars: ctx.text.length });
+  } catch (err) {
+    if (err.code === 'ENOENT') return res.status(404).json({ error: 'project not found' });
+    next(err);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Compact an over-long AI request — the escape hatch for the 2000-char
+// client limit (all three AI tabs block longer prompts). The client sends
+// the over-long prompt here; the model compresses it to under 1800 chars
+// (see buildCompactPrompt in src/aiCompact.js) and the client replaces
+// the input with the compacted text and sends it through the normal ask
+// flow. No reading context, no history — the request text is the whole
+// input. Logged as feature 'ai-compact'. A compaction that still exceeds
+// 2000 chars is returned as-is (the client re-shows the error + buttons);
+// an empty compaction is a 502. LLM unconfigured → 503 like the other
+// AI endpoints.
+// ---------------------------------------------------------------------------
+
+app.post('/api/projects/:slug/ai-compact', async (req, res, next) => {
+  try {
+    const { text, model } = req.body ?? {};
+    if (typeof text !== 'string' || !text.trim()) {
+      return res.status(400).json({ error: 'text (string) is required' });
+    }
+    if (text.length > MAX_AI_COMPACT_INPUT_CHARS) {
+      return res.status(400).json({ error: `text exceeds the ${MAX_AI_COMPACT_INPUT_CHARS}-character limit` });
+    }
+    if (model !== undefined && model !== null
+      && (typeof model !== 'string' || !(await isAllowedModel(model)))) {
+      return res.status(400).json({ error: 'model is not available for this API key' });
+    }
+    const project = await readProject(req.params.slug);
+    void project; // scope check only — compaction needs no project data
+    let compacted;
+    try {
+      compacted = await generateText(buildCompactPrompt(text.trim()), {
+        model: typeof model === 'string' && model.trim() ? model.trim() : undefined,
+        log: { feature: 'ai-compact', instruction: text.trim() },
+      });
+    } catch (err) {
+      if (err.code === LLM_NOT_CONFIGURED) {
+        return res.status(503).json({ error: 'LLM not configured', hint: err.hint });
+      }
+      if (err.code === 'LLM_BAD_RESPONSE') {
+        return res.status(err.status || 502).json({ error: err.message });
+      }
+      throw err;
+    }
+    const out = String(compacted ?? '').trim();
+    if (!out) return res.status(502).json({ error: 'The AI returned an empty compaction' });
+    res.json({ text: out });
   } catch (err) {
     if (err.code === 'ENOENT') return res.status(404).json({ error: 'project not found' });
     next(err);

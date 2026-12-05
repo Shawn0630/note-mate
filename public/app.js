@@ -8735,10 +8735,15 @@ function renderAiPanel() {
           <input type="text" id="ai-code-prompt" placeholder="What should the code do? e.g. plot the attention weights" autocomplete="off">
           <button type="button" class="primary" id="ai-code-send">Send</button>
         </div>
-        <div class="ai-status" id="ai-code-status"></div>`;
+        <div class="ai-status" id="ai-code-status"></div>
+        <button type="button" id="ai-code-clear" class="ai-clear">Clear session</button>`;
       $('#ai-code-send', panel).addEventListener('click', askAiCode);
       $('#ai-code-prompt', panel).addEventListener('keydown', (e) => {
         if (e.key === 'Enter') { e.preventDefault(); askAiCode(); }
+      });
+      $('#ai-code-clear', panel).addEventListener('click', () => {
+        aiCodeThread().messages = [];
+        renderAiCodeThread();
       });
       renderAiCodeThread();
     } else if (state.aiTab === 'markdown') {
@@ -8749,10 +8754,15 @@ function renderAiPanel() {
           <input type="text" id="ai-md-prompt" placeholder="What should the note say? e.g. explain what xenc is in 3 bullets" autocomplete="off">
           <button type="button" class="primary" id="ai-md-send">Send</button>
         </div>
-        <div class="ai-status" id="ai-md-status"></div>`;
+        <div class="ai-status" id="ai-md-status"></div>
+        <button type="button" id="ai-md-clear" class="ai-clear">Clear session</button>`;
       $('#ai-md-send', panel).addEventListener('click', askAiMd);
       $('#ai-md-prompt', panel).addEventListener('keydown', (e) => {
         if (e.key === 'Enter') { e.preventDefault(); askAiMd(); }
+      });
+      $('#ai-md-clear', panel).addEventListener('click', () => {
+        aiMdThread().messages = [];
+        renderAiMdThread();
       });
       renderAiMdThread();
     } else {
@@ -8980,6 +8990,65 @@ function renderAiCodeThread() {
   thread.scrollTop = thread.scrollHeight;
 }
 
+const AI_PROMPT_MAX_CHARS = 2000;
+const AI_NOT_CONFIGURED_MSG = 'AI is not configured — set LLM_API_KEY and LLM_MODEL in server/.env, then restart the server.';
+
+/* Over-long prompt escape hatches, shared by the three AI tabs. When the
+   prompt exceeds AI_PROMPT_MAX_CHARS the status area shows the error
+   plus two buttons instead of a bare refusal:
+   - Clear session: empties this tab's thread (the input text stays, so
+     the user can trim and resend).
+   - Compact & send: POSTs the prompt to /ai-compact, replaces the input
+     with the compacted text, then re-enters the tab's ask flow
+     (`resend`). A still-too-long compaction re-shows the error +
+     buttons; an unconfigured LLM shows the config error. */
+function showOverlongPromptActions({ statusEl, input, prompt, clearThread, resend }) {
+  statusEl.classList.add('error');
+  statusEl.textContent = 'Keep the request under 2000 characters.';
+  const row = document.createElement('div');
+  row.className = 'ai-overlong-actions';
+  const clearBtn = document.createElement('button');
+  clearBtn.type = 'button';
+  clearBtn.textContent = 'Clear session';
+  clearBtn.addEventListener('click', () => {
+    clearThread();
+    statusEl.textContent = '';
+    statusEl.classList.remove('error');
+  });
+  const compactBtn = document.createElement('button');
+  compactBtn.type = 'button';
+  compactBtn.className = 'primary';
+  compactBtn.textContent = 'Compact & send';
+  compactBtn.addEventListener('click', async () => {
+    clearBtn.disabled = true;
+    compactBtn.disabled = true;
+    compactBtn.textContent = 'Compacting…';
+    try {
+      const res = await apiJson(`/api/projects/${encodeURIComponent(state.project.slug)}/ai-compact`, 'POST', {
+        text: prompt,
+        model: state.aiModel || undefined,
+      });
+      const compacted = String(res.text || '').trim();
+      if (!compacted) {
+        statusEl.textContent = 'Compaction came back empty — trim the request and send again.';
+        statusEl.classList.add('error');
+        return;
+      }
+      input.value = compacted;
+      statusEl.textContent = '';
+      statusEl.classList.remove('error');
+      await resend();
+    } catch (err) {
+      statusEl.textContent = /LLM not configured/i.test(err.message || '')
+        ? AI_NOT_CONFIGURED_MSG
+        : err.message;
+      statusEl.classList.add('error');
+    }
+  });
+  row.append(clearBtn, compactBtn);
+  statusEl.append(row);
+}
+
 async function askAiCode() {
   const panel = $('#ai-panel', view);
   if (!panel || !state.panels.ai || state.aiTab !== 'code') return;
@@ -8989,7 +9058,14 @@ async function askAiCode() {
   const prompt = (input.value || '').trim();
   statusEl.classList.remove('error');
   if (!prompt) { statusEl.textContent = 'Type what you want the code to do.'; return; }
-  if (prompt.length > 2000) { statusEl.textContent = 'Keep the request under 2000 characters.'; return; }
+  if (prompt.length > AI_PROMPT_MAX_CHARS) {
+    showOverlongPromptActions({
+      statusEl, input, prompt,
+      clearThread: () => { aiCodeThread().messages = []; renderAiCodeThread(); },
+      resend: askAiCode,
+    });
+    return;
+  }
   if (!state.activeNotebook) {
     statusEl.textContent = 'Open a notebook first — Code AI writes code for the current notebook.';
     statusEl.classList.add('error');
@@ -9240,7 +9316,14 @@ async function askAiMd() {
   const prompt = (input.value || '').trim();
   statusEl.classList.remove('error');
   if (!prompt) { statusEl.textContent = 'Type what the note should say.'; return; }
-  if (prompt.length > 2000) { statusEl.textContent = 'Keep the request under 2000 characters.'; return; }
+  if (prompt.length > AI_PROMPT_MAX_CHARS) {
+    showOverlongPromptActions({
+      statusEl, input, prompt,
+      clearThread: () => { aiMdThread().messages = []; renderAiMdThread(); },
+      resend: askAiMd,
+    });
+    return;
+  }
   if (!state.activeNotebook) {
     statusEl.textContent = 'Open a notebook first — Markdown AI drafts notes for the current notebook.';
     statusEl.classList.add('error');
@@ -9564,7 +9647,14 @@ async function askAi() {
   const prompt = (input.value || '').trim();
   statusEl.classList.remove('error');
   if (!prompt) { statusEl.textContent = 'Type what you want the AI to write.'; return; }
-  if (prompt.length > 2000) { statusEl.textContent = 'Keep the request under 2000 characters.'; return; }
+  if (prompt.length > AI_PROMPT_MAX_CHARS) {
+    showOverlongPromptActions({
+      statusEl, input, prompt,
+      clearThread: () => { aiThread().messages = []; renderAiThread(); },
+      resend: askAi,
+    });
+    return;
+  }
   const thread = aiThread();
   const ch = activeOutlineChapter();
   const history = thread.messages.slice(-6).map((m) => ({
