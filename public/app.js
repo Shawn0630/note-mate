@@ -5944,6 +5944,7 @@ function sizeNoteTabInput(input) {
 }
 
 function enterNoteRename(name) {
+  if (name === 'notes.md') return; // the Master is never renamed
   renamingNoteName = name;
   renderNotebookPane(); // focus + selection happen at the end of the render
 }
@@ -5955,6 +5956,26 @@ function suppressNoteRenameCommit() {
   noteRenameSuppressed = true;
   setTimeout(() => { noteRenameSuppressed = false; }, 0);
 }
+
+/* Manual double-click detection. The dblclick DOM event cannot be
+   trusted here: a single click on a tab or a Files row switches/opens
+   the file and re-renders the bar/panel, so with a human double-click
+   interval the second click lands on a NEW element and Chrome never
+   fires dblclick at all (the first click's target was destroyed by
+   the re-render). The tracker lives in module state, so it survives
+   the re-render. One tracker per surface, so a click in one place can
+   never arm a rename in the other. */
+function makeDoubleClickTracker(windowMs = 500) {
+  let last = { name: null, at: 0 };
+  return (name) => {
+    const now = Date.now();
+    const dbl = last.name === name && now - last.at < windowMs;
+    last = { name, at: now };
+    return dbl;
+  };
+}
+const isTabDoubleClick = makeDoubleClickTracker();
+const isFilesDoubleClick = makeDoubleClickTracker();
 
 function cancelNoteRename(input) {
   renamingNoteName = null;
@@ -5976,9 +5997,12 @@ async function commitNoteRename(oldName, input) {
   if (noteRenameSuppressed) return; // the delete click owns the next render
   const name = input.value.trim();
   if (!name || name === oldName) { renderNotebookPane(); return; }
-  if (!name.toLowerCase().endsWith('.md')) {
+  // A rename keeps the file's kind: a notebook stays a notebook, a
+  // markdown note stays a markdown note — the extension cannot change.
+  const ext = oldName.toLowerCase().endsWith('.ipynb') ? '.ipynb' : '.md';
+  if (!name.toLowerCase().endsWith(ext)) {
     renderNotebookPane();
-    setSaveStatus('Rename failed: the name must end with .md.', 'error');
+    setSaveStatus(`Rename failed: the name must end with ${ext}.`, 'error');
     return;
   }
   if (state.notes.some((n) => n.name === name)) {
@@ -5989,14 +6013,29 @@ async function commitNoteRename(oldName, input) {
   if (state.saveTimer) { clearTimeout(state.saveTimer); state.saveTimer = null; }
   try {
     const data = await apiJson(`/api/projects/${encodeURIComponent(state.project.slug)}/notes/${encodeURIComponent(oldName)}/rename`, 'POST', { name });
-    // The server retargets the note's link entries in notes.md; sync the
-    // cache from the returned text.
-    if (data && typeof data.notesMd === 'string') syncNotesMdCache(data.notesMd);
+    applyNoteRename(oldName, name, data?.notesMd);
   } catch (err) {
     renderNotebookPane();
     setSaveStatus(`Rename failed: ${err.message}`, 'error');
     return;
   }
+  // Status last: renderNotebookPane rebuilds the tab bar (and with it
+  // #save-status), so a message set before the render would be wiped.
+  renderNotebookPane();
+  renderChapterPanel();
+  renderLeftPreview();
+  setSaveStatus(`Renamed to ${name}.`);
+}
+
+/* Shared post-rename bookkeeping for a top-level note/notebook file:
+   the notes list, the open tabs, the active + preview names, and the
+   notes.md link cache (the server retargets the renamed file's link
+   entries; the returned text syncs the cache). Callers do their own
+   re-render + status. */
+function applyNoteRename(oldName, name, notesMd) {
+  // The server retargets the note's link entries in notes.md; sync the
+  // cache from the returned text.
+  if (typeof notesMd === 'string') syncNotesMdCache(notesMd);
   const entry = state.notes.find((n) => n.name === oldName);
   if (entry) entry.name = name;
   if (state.openNotes.has(oldName)) {
@@ -6006,12 +6045,6 @@ async function commitNoteRename(oldName, input) {
   }
   if (state.activeNoteName === oldName) state.activeNoteName = name;
   if (state.previewNoteName === oldName) state.previewNoteName = name;
-  // Status last: renderNotebookPane rebuilds the tab bar (and with it
-  // #save-status), so a message set before the render would be wiped.
-  renderNotebookPane();
-  renderChapterPanel();
-  renderLeftPreview();
-  setSaveStatus(`Renamed to ${name}.`);
 }
 
 function armNoteDelete(name) {
@@ -6063,6 +6096,10 @@ function renderNotebookPane() {
   // A rename in progress for a note that no longer exists (deleted
   // elsewhere) leaves rename mode instead of rendering a stale input.
   if (renamingNoteName && !state.notes.some((n) => n.name === renamingNoteName)) renamingNoteName = null;
+  // The tab bar is rebuilt below (innerHTML), which resets its
+  // horizontal scroll to 0 — preserve it, or a double-click on a tab
+  // in a scrolled bar lands its second click on a different tab.
+  const tabsScrollLeft = pane.querySelector('#notebook-tabs')?.scrollLeft ?? 0;
   // No toolbar row: the tab bar is on top, the editor/notebook directly
   // below. Preview lives in the left pane (picker + Export next to it),
   // Ask AI in the top bar, + Note here / new note / new notebook / labs
@@ -6090,7 +6127,7 @@ function renderNotebookPane() {
     const tab = document.createElement('button');
     tab.type = 'button';
     tab.className = `note-tab${isActive ? ' active' : ''}`;
-    if (n.kind === 'md' && renamingNoteName === n.name) {
+    if (renamingNoteName === n.name) {
       // Rename mode (entered by double-click): a borderless input
       // styled exactly like the tab label; Enter/blur commits, Escape
       // cancels. It grows with the name as you type.
@@ -6109,7 +6146,7 @@ function renderNotebookPane() {
       tab.appendChild(input);
     } else {
       tab.textContent = n.name;
-      if (n.kind === 'md') tab.title = 'Double-click to rename';
+      if (n.name !== 'notes.md') tab.title = 'Double-click to rename';
     }
     // × only closes (hides) the tab — the file stays on disk and
     // re-opens from Files. Deleting a file lives in the Files directory
@@ -6124,6 +6161,10 @@ function renderNotebookPane() {
     close.addEventListener('click', (e) => { e.stopPropagation(); closeNoteTab(n.name); });
     tab.appendChild(close);
     tab.addEventListener('click', async () => {
+      // Double-click to rename, detected here (not via the dblclick
+      // event — see makeDoubleClickTracker): the second click of a
+      // double-click is what enters rename mode.
+      if (isTabDoubleClick(n.name)) { enterNoteRename(n.name); return; }
       if (isActive) return;
       await loadNote(n.name);
       renderNotebookPane();
@@ -6131,23 +6172,10 @@ function renderNotebookPane() {
     });
     tabs.appendChild(tab);
   });
-  // Double-click a markdown tab name to rename (single-click still
-  // switches). Delegated to the tab bar, not the tab: switching tabs
-  // re-renders the bar between the two clicks of a double-click, so a
-  // per-tab listener can miss the second click entirely — and when the
-  // two clicks land on different elements the dblclick event itself
-  // targets their common ancestor, so the tab is resolved from the
-  // mouse position instead of the event target.
-  tabs.addEventListener('dblclick', (e) => {
-    if (e.target.closest('.tab-close')) return; // that's the close ×
-    const under = document.elementFromPoint(e.clientX, e.clientY);
-    const tabEl = under?.closest('.note-tab');
-    if (!tabEl || tabEl.classList.contains('lab-tab') || tabEl.classList.contains('section-tab')) return;
-    const name = (tabEl.querySelector('input')?.value || tabEl.textContent || '')
-      .replace(/Sure\?|✕/g, '').trim();
-    const note = state.notes.find((n) => n.name === name);
-    if (note?.kind === 'md' && note.name !== 'notes.md') enterNoteRename(note.name);
-  });
+  // (No dblclick listener on the tab bar: the rename entry is the
+  // manual double-click detection in the tab click handler above —
+  // the dblclick event never fires once the first click's tab switch
+  // has re-rendered the bar.)
   // Labs opened as tabs (v1.1): only the opened lab becomes a tab.
   state.labTabs.forEach((lab) => {
     const isActive = state.activeTabKind === 'lab' && state.activeLab
@@ -6214,6 +6242,8 @@ function renderNotebookPane() {
     const input = $('.note-tab-input', tabs);
     if (input) { sizeNoteTabInput(input); input.focus(); input.select(); }
   }
+  // Restore the tab bar's horizontal scroll (see the capture above).
+  tabs.scrollLeft = tabsScrollLeft;
 
   // The Files directory lists state.notes (Notes + Notebooks groups),
   // and every path that changes state.notes — create notebook/note,
@@ -6271,20 +6301,121 @@ function filesSection(title) {
   return el;
 }
 
+/* Files-directory rename (the tab rename's inline pattern, but the
+   input lives in the Files row). Double-click the row name;
+   Enter/blur commits, Escape cancels. The × mousedown suppresses the
+   commit exactly like the tab ×, so a delete click drops the
+   half-typed rename. Only the top-level Notes/Notebooks rows are
+   renamable (notes.md never is); section notebooks live in Manage. */
+let renamingFilesName = null;
+let filesRenameSuppressed = false;
+let filesRendering = false;
+
+function enterFilesRename(name) {
+  if (name === 'notes.md') return; // the Master is never renamed
+  renamingFilesName = name;
+  refreshFilesLists(); // focus + selection happen at the end of the render
+}
+
+function suppressFilesRenameCommit() {
+  // Clicking the row's own × blurs the rename input; the delete intent
+  // wins and the half-typed rename is dropped. The blur runs
+  // synchronously inside this mousedown, so clear the flag next tick.
+  filesRenameSuppressed = true;
+  setTimeout(() => { filesRenameSuppressed = false; }, 0);
+}
+
+function cancelFilesRename(input) {
+  renamingFilesName = null;
+  input.dataset.done = '1';
+  input.blur();
+  refreshFilesLists();
+}
+
+async function commitFilesRename(oldName, input) {
+  // Blur fired while the Files list is being re-rendered (the input is
+  // destroyed by the rebuild): not a user commit — leave rename mode
+  // alone so the re-render restores the input. A disconnected input is
+  // the same case (blur from removal, not from the user).
+  if (filesRendering || !input.isConnected) return;
+  renamingFilesName = null;
+  if (input.dataset.done) return;
+  input.dataset.done = '1';
+  if (filesRenameSuppressed) return; // the delete click owns the next render
+  const name = input.value.trim();
+  if (!name || name === oldName) { refreshFilesLists(); return; }
+  // A rename keeps the file's kind: a notebook stays a notebook, a
+  // markdown note stays a markdown note — the extension cannot change.
+  const ext = oldName.toLowerCase().endsWith('.ipynb') ? '.ipynb' : '.md';
+  if (!name.toLowerCase().endsWith(ext)) {
+    refreshFilesLists();
+    setSaveStatus(`Rename failed: the name must end with ${ext}.`, 'error');
+    return;
+  }
+  if (state.notes.some((n) => n.name === name)) {
+    refreshFilesLists();
+    setSaveStatus(`Rename failed: ${name} already exists.`, 'error');
+    return;
+  }
+  if (state.saveTimer) { clearTimeout(state.saveTimer); state.saveTimer = null; }
+  try {
+    const data = await apiJson(`/api/projects/${encodeURIComponent(state.project.slug)}/notes/${encodeURIComponent(oldName)}/rename`, 'POST', { name });
+    applyNoteRename(oldName, name, data?.notesMd);
+  } catch (err) {
+    refreshFilesLists();
+    setSaveStatus(`Rename failed: ${err.message}`, 'error');
+    return;
+  }
+  // Status last: renderNotebookPane rebuilds the tab bar (and with it
+  // #save-status), so a message set before the render would be wiped.
+  renderNotebookPane();
+  renderChapterPanel();
+  renderLeftPreview();
+  setSaveStatus(`Renamed to ${name}.`);
+}
+
 /* One directory row: the name opens the file (or focuses its tab), the
    tag names the kind (language / Master / Lab), and owned files get the
    two-click delete — the ONLY place a file can be deleted from.
-   notes.md (Master) and labs never get a delete control. */
-function filesRow({ label, title, tag, active, deletable, name, onOpen }) {
+   notes.md (Master) and labs never get a delete control. Renamable
+   rows (top-level Notes/Notebooks, never notes.md) rename inline on
+   double-click, like the tab rename. */
+function filesRow({ label, title, tag, active, deletable, name, onOpen, renamable = false }) {
   const row = document.createElement('div');
   row.className = `files-row${active ? ' active' : ''}`;
-  const btn = document.createElement('button');
-  btn.type = 'button';
-  btn.className = 'files-row-name';
-  btn.textContent = label;
-  if (title) btn.title = title;
-  btn.addEventListener('click', onOpen);
-  row.appendChild(btn);
+  if (renamable && renamingFilesName === name) {
+    // Rename mode (entered by double-click): a borderless input styled
+    // exactly like the row label; Enter/blur commits, Escape cancels.
+    // It grows with the name as you type.
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.className = 'files-row-input';
+    input.value = name;
+    input.title = 'Rename (Enter to confirm, Esc to cancel)';
+    input.addEventListener('click', (e) => e.stopPropagation());
+    input.addEventListener('input', () => sizeNoteTabInput(input));
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); input.blur(); }
+      if (e.key === 'Escape') { e.preventDefault(); cancelFilesRename(input); }
+    });
+    input.addEventListener('blur', () => commitFilesRename(name, input));
+    row.appendChild(input);
+  } else {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'files-row-name';
+    btn.textContent = label;
+    if (title) btn.title = title;
+    else if (renamable) btn.title = 'Double-click to rename';
+    btn.addEventListener('click', () => {
+      // Double-click to rename, detected here (not via the dblclick
+      // event — see makeDoubleClickTracker): the second click of a
+      // double-click is what enters rename mode.
+      if (renamable && isFilesDoubleClick(name)) { enterFilesRename(name); return; }
+      onOpen();
+    });
+    row.appendChild(btn);
+  }
   if (tag) {
     const t = document.createElement('span');
     t.className = 'files-tag';
@@ -6296,6 +6427,7 @@ function filesRow({ label, title, tag, active, deletable, name, onOpen }) {
     del.className = `files-del${armedNoteDelete === name ? ' armed' : ''}`;
     del.textContent = armedNoteDelete === name ? 'Sure?' : '✕';
     del.title = armedNoteDelete === name ? 'Click again to confirm delete' : 'Delete this file';
+    del.addEventListener('mousedown', () => suppressFilesRenameCommit());
     del.addEventListener('click', (e) => { e.stopPropagation(); armNoteDelete(name); });
     row.appendChild(del);
   }
@@ -6389,6 +6521,14 @@ function renderRepoFileNodes(list, key, nodes, depth) {
 }
 
 function renderFilesList(host) {
+  // A rename in progress for a file that no longer exists (deleted
+  // elsewhere) leaves rename mode instead of rendering a stale input.
+  if (renamingFilesName && !state.notes.some((n) => n.name === renamingFilesName)) renamingFilesName = null;
+  // The list is rebuilt below (innerHTML), which resets the panel's
+  // vertical scroll to 0 — preserve it, or a double-click on a row in
+  // a scrolled list lands its second click on a different row.
+  const listScrollTop = host.scrollTop;
+  filesRendering = true;
   host.innerHTML = '';
   const list = document.createElement('div');
   list.className = 'files-list';
@@ -6401,6 +6541,7 @@ function renderFilesList(host) {
         tag: n.name === 'notes.md' ? 'Master' : null,
         active: state.activeTabKind === 'note' && state.activeNoteName === n.name,
         deletable: n.name !== 'notes.md',
+        renamable: n.name !== 'notes.md',
         name: n.name,
         onOpen: () => openNoteFromDirectory(n.name),
       }));
@@ -6415,6 +6556,7 @@ function renderFilesList(host) {
         tag: n.language ? (NB_LANG_TAG[String(n.language).toLowerCase()] || String(n.language)) : null,
         active: state.activeTabKind === 'note' && state.activeNoteName === n.name,
         deletable: true,
+        renamable: true,
         name: n.name,
         onOpen: () => openNoteFromDirectory(n.name),
       }));
@@ -6543,6 +6685,15 @@ function renderFilesList(host) {
     }
   }
   host.appendChild(list);
+  filesRendering = false;
+  // Restore the panel's vertical scroll (see the capture above).
+  host.scrollTop = listScrollTop;
+  // A rename in progress survives a re-render — put the focus back in
+  // it, text selected.
+  if (renamingFilesName) {
+    const input = host.querySelector('.files-row-input');
+    if (input) { sizeNoteTabInput(input); input.focus(); input.select(); }
+  }
 }
 
 /* Re-fill every directory list in the DOM (the Files panel) without

@@ -877,6 +877,22 @@ input[type="text"].note-tab-input {
   text-overflow: ellipsis;
   cursor: pointer;
 }
+/* Rename input in the Files directory: looks exactly like the row
+   label (same transparent, borderless treatment as .note-tab-input). */
+input[type="text"].files-row-input {
+  flex: none;
+  min-width: 0;
+  max-width: 100%;
+  font: inherit;
+  font-size: 13px;
+  color: var(--ink);
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  outline: none;
+  padding: 4px 0;
+  margin: 0;
+}
 .files-tag {
   font-size: 11.5px;
   font-weight: 600;
