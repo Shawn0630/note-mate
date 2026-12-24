@@ -1152,6 +1152,7 @@ input[type="text"].files-row-input {
   letter-spacing: .5px;
 }
 .nb-cell-head .spacer { flex: 1; }
+.nb-cell-num { font-variant-numeric: tabular-nums; color: var(--ink); }
 .nb-cell-head button { font-size: 12px; padding: 2px 8px; }
 .nb-cell .md-preview { padding: 12px 16px; }
 .nb-code-source {

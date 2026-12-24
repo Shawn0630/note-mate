@@ -8970,7 +8970,7 @@ function renderIpynbBody(body) {
     if (cell.cell_type === 'markdown') {
       cellEl.innerHTML = `
       <div class="nb-cell-card">
-        <div class="nb-cell-head"><span>Markdown</span><span class="spacer"></span>
+        <div class="nb-cell-head"><span class="nb-cell-num">#${idx + 1}</span><span>Markdown</span><span class="spacer"></span>
           <button type="button" class="rail-btn rail-btn-ai" data-cell-ai-md="${idx}" title="Ask Markdown AI about this cell">✨ AI</button>
           <button type="button" data-md-edit="${idx}">Edit</button>
           <button type="button" data-cell-del="${idx}">Delete</button></div>
@@ -9027,7 +9027,7 @@ function renderIpynbBody(body) {
       // Delete removes it.
       cellEl.innerHTML = `
       <div class="nb-cell-card">
-        <div class="nb-cell-head"><label class="nb-export-check" title="Select for Markdown export">
+        <div class="nb-cell-head"><span class="nb-cell-num">#${idx + 1}</span><label class="nb-export-check" title="Select for Markdown export">
             <input type="checkbox" data-cell-select="${idx}" ${state.exportSelection.has(idx) ? 'checked' : ''}> Export</label>
           <span>Code · ${esc(lang)}</span><span class="spacer"></span>
           <button type="button" class="rail-btn rail-btn-ai" data-cell-ai="${idx}" title="Ask Code AI about this cell">✨ AI</button>
