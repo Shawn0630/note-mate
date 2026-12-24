@@ -2893,6 +2893,25 @@ app.post('/api/projects/:slug/ai-compact', async (req, res, next) => {
 // inserts it into notes.md (notes PUT path) or downloads it as .md.
 // ---------------------------------------------------------------------------
 
+// Write exported plot PNGs under notes/assets/ (content-hash dedupe: a
+// same-named file already on disk has the same bytes and wins). Returns
+// the image list with project-relative paths.
+async function writeExportImages(slug, renderedImages) {
+  const assetsDir = resolveProjectPath(DATA_DIR, slug, 'notes', 'assets');
+  await fsp.mkdir(assetsDir, { recursive: true });
+  const images = [];
+  for (const img of renderedImages) {
+    const file = path.join(assetsDir, img.fileName);
+    try {
+      await fsp.stat(file); // already there — same hash means same bytes
+    } catch {
+      await fsp.writeFile(file, Buffer.from(img.base64, 'base64'));
+    }
+    images.push({ cellIndex: img.cellIndex, fileName: img.fileName, path: `assets/${img.fileName}` });
+  }
+  return images;
+}
+
 app.post('/api/projects/:slug/export-cells', async (req, res, next) => {
   try {
     await readProject(req.params.slug); // 404 before anything is written
@@ -2923,20 +2942,81 @@ app.post('/api/projects/:slug/export-cells', async (req, res, next) => {
     } catch (err) {
       return res.status(err.status || 400).json({ error: err.message });
     }
-    // Write plot PNGs (dedupe: same content-hash name already on disk wins).
-    const assetsDir = resolveProjectPath(DATA_DIR, req.params.slug, 'notes', 'assets');
-    await fsp.mkdir(assetsDir, { recursive: true });
-    const images = [];
-    for (const img of rendered.images) {
-      const file = path.join(assetsDir, img.fileName);
-      try {
-        await fsp.stat(file); // already there — same hash means same bytes
-      } catch {
-        await fsp.writeFile(file, Buffer.from(img.base64, 'base64'));
-      }
-      images.push({ cellIndex: img.cellIndex, fileName: img.fileName, path: `assets/${img.fileName}` });
-    }
+    const images = await writeExportImages(req.params.slug, rendered.images);
     res.json({ markdown: rendered.markdown, images, cells: cells.length });
+  } catch (err) {
+    if (err.code === 'ENOENT') return res.status(404).json({ error: 'project not found' });
+    next(err);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Export the WHOLE notebook as a direct download — DETERMINISTIC, no LLM.
+// Body {notebook, name, format: 'markdown' | 'ipynb'}; the client sends
+// the notebook JSON exactly as the user sees it (saved or not), same as
+// export-cells. Response is always a binary attachment (errors stay JSON
+// {error}):
+//   format 'ipynb'    → the validated notebook JSON, filename `name`.
+//   format 'markdown' → notebookToMarkdown (all cells, all outputs);
+//                       plot PNGs are written to notes/assets/ (same
+//                       dedupe as export-cells) and, when any exist, the
+//                       download is a ZIP of <base>.md + assets/<file>.png
+//                       so the relative links resolve after unzipping;
+//                       with no plots it is the bare <base>.md.
+// No cell cap: whole notebooks run past the selected-cells limit.
+// ---------------------------------------------------------------------------
+
+app.post('/api/projects/:slug/export-notebook', async (req, res, next) => {
+  try {
+    await readProject(req.params.slug); // 404 before anything is written
+    const { notebook, name, format } = req.body ?? {};
+    if (typeof notebook !== 'object' || notebook === null || Array.isArray(notebook)) {
+      return res.status(400).json({ error: 'notebook (object) is required' });
+    }
+    let nb;
+    try {
+      nb = parseNotebook(JSON.stringify(notebook));
+    } catch (e) {
+      return res.status(400).json({ error: e.message });
+    }
+    if (typeof name !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]*\.ipynb$/.test(name)) {
+      return res.status(400).json({ error: 'name must be a .ipynb file name without path separators' });
+    }
+    if (format !== 'markdown' && format !== 'ipynb') {
+      return res.status(400).json({ error: "format must be 'markdown' or 'ipynb'" });
+    }
+    const base = name.replace(/\.ipynb$/i, '');
+    if (format === 'ipynb') {
+      const buf = Buffer.from(`${JSON.stringify(nb, null, 1)}\n`, 'utf8');
+      res.set('Content-Type', 'application/x-ipynb+json');
+      res.set('Content-Disposition', `attachment; filename="${name}"`);
+      res.set('Content-Length', String(buf.length));
+      return res.send(buf);
+    }
+    let rendered;
+    try {
+      rendered = notebookToMarkdown({ notebook: nb, name });
+    } catch (err) {
+      return res.status(err.status || 400).json({ error: err.message });
+    }
+    if (!rendered.images.length) {
+      const buf = Buffer.from(rendered.markdown, 'utf8');
+      res.set('Content-Type', 'text/markdown; charset=utf-8');
+      res.set('Content-Disposition', `attachment; filename="${base}.md"`);
+      res.set('Content-Length', String(buf.length));
+      return res.send(buf);
+    }
+    await writeExportImages(req.params.slug, rendered.images);
+    const zip = createZip();
+    zip.addFile(`${base}.md`, rendered.markdown);
+    for (const img of rendered.images) {
+      zip.addFile(`assets/${img.fileName}`, Buffer.from(img.base64, 'base64'));
+    }
+    const buf = zip.toBuffer();
+    res.set('Content-Type', 'application/zip');
+    res.set('Content-Disposition', `attachment; filename="${base}.zip"`);
+    res.set('Content-Length', String(buf.length));
+    return res.send(buf);
   } catch (err) {
     if (err.code === 'ENOENT') return res.status(404).json({ error: 'project not found' });
     next(err);

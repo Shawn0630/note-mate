@@ -20,6 +20,10 @@
                                               → {markdown, chapter, contextChars}
    - POST   /api/projects/:slug/export-cells  {notebook, name, cells:[indexes]}
                                               → {markdown, images, cells}
+   - POST   /api/projects/:slug/export-notebook {notebook, name, format}
+                                              → attachment: .ipynb, .md, or
+                                              .zip (<base>.md + assets/)
+                                              when the markdown has plots
    - GET    /api/projects/:slug/assets/:file  exported plot PNG (notes/assets/)
    - POST   /api/projects/:slug/assets        {dataUrl} → {fileName, path}
                                               pasted screenshot (notes/assets/)
@@ -8917,21 +8921,33 @@ function renderIpynbBody(body) {
     state.exportSelection = new Set();
     state.exportSelectionFor = notebookKey();
   }
-  // One toolbar row above the cells: Undo + Run all (Run all not for
-  // Java — cells cannot share one session), at the TOP RIGHT with
-  // breathing room. Export lives at the cell level now (a rail button
-  // beside each code cell), so the toolbar carries no Export button.
-  // Undo covers this notebook's edits, adds, deletes and Code AI
+  // One toolbar row above the cells: whole-notebook export (.ipynb /
+  // Markdown) + Undo + Run all (Run all not for Java — cells cannot
+  // share one session), at the TOP RIGHT with breathing room. Selected-
+  // cell export lives at the cell level (a rail button beside each code
+  // cell). Undo covers this notebook's edits, adds, deletes and Code AI
   // Applies — never runs. Disabled while its stack is empty.
   const runAllRow = `
     <div class="nb-runall-row">
       <span class="save-status" id="nb-runall-status"></span>
+      <button type="button" id="nb-export-ipynb"
+        title="Download this notebook as a .ipynb file">Export .ipynb</button>
+      <button type="button" id="nb-export-markdown"
+        title="Download this notebook as Markdown, outputs included (ZIP when it has plots)">Export Markdown</button>
       <button type="button" id="nb-undo" title="Undo the last change in this notebook"
         ${(nbUndoStack().length || nbEditBaselines.hasUncommittedChange()) ? '' : 'disabled'}>Undo</button>
       ${lang === 'java' ? '' : `<button type="button" class="run-btn" id="nb-run-all"
         title="Run all code cells top to bottom in one shared session">▶ Run all</button>`}
     </div>`;
   body.innerHTML = `${runAllRow}<div class="nb-cells" id="nb-cells"></div>`;
+  const exportIpynbBtn = $('#nb-export-ipynb', body);
+  if (exportIpynbBtn) {
+    exportIpynbBtn.addEventListener('click', () => exportWholeNotebook('ipynb'));
+  }
+  const exportMarkdownBtn = $('#nb-export-markdown', body);
+  if (exportMarkdownBtn) {
+    exportMarkdownBtn.addEventListener('click', () => exportWholeNotebook('markdown'));
+  }
   const undoBtn = $('#nb-undo', body);
   if (undoBtn) {
     undoBtn.addEventListener('click', () => undoNotebook());
@@ -10683,6 +10699,43 @@ async function exportSelectedCells() {
       notebook: state.activeNotebook, name, cells: indices,
     });
     openCellExportModal(res.markdown, name, res.images || []);
+  } catch (err) {
+    const status = $('#nb-runall-status', view);
+    if (status) status.textContent = `Export failed: ${err.message}`;
+  }
+}
+
+/* Whole-notebook export: direct download, no preview. The notebook goes
+   exactly as the user sees it (open typing sessions committed first,
+   unsaved edits and outputs included). The server answers with an
+   attachment — .ipynb, .md, or .zip (<base>.md + assets/) when the
+   markdown carries plots — and names it in Content-Disposition. */
+async function exportWholeNotebook(format) {
+  if (!state.activeNotebook) return;
+  commitAllNbEdits();
+  const name = state.activeTabKind === 'lab' && state.activeLab
+    ? state.activeLab.name : state.activeNoteName;
+  const base = String(name || 'notebook').replace(/\.ipynb$/i, '');
+  try {
+    const res = await fetch(
+      `/api/projects/${encodeURIComponent(state.project.slug)}/export-notebook`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ notebook: state.activeNotebook, name, format }),
+      },
+    );
+    if (!res.ok) {
+      let msg = `Export failed (${res.status})`;
+      try { const data = await res.json(); if (data && data.error) msg = data.error; } catch { /* keep default */ }
+      throw new Error(msg);
+    }
+    const disposition = res.headers.get('Content-Disposition') || '';
+    const named = disposition.match(/filename="([^"]+)"/);
+    const fileName = named ? named[1]
+      : (format === 'ipynb' ? `${base}.ipynb` : `${base}.md`);
+    const blob = await res.blob();
+    downloadBlob(blob, fileName, blob.type || 'application/octet-stream');
   } catch (err) {
     const status = $('#nb-runall-status', view);
     if (status) status.textContent = `Export failed: ${err.message}`;

@@ -1311,7 +1311,7 @@ input[type="text"].files-row-input {
 }
 .nb-output img { max-width: 100%; display: block; margin-top: 8px; background: #fff; }
 .nb-output:empty { display: none; }
-.nb-runall-row { display: flex; gap: 8px; align-items: center; justify-content: flex-end; padding: 10px 14px 12px; }
+.nb-runall-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: flex-end; padding: 10px 14px 12px; }
 .nb-runall-row #nb-runall-status { margin-right: auto; }
 .nb-add-row { display: flex; gap: 8px; justify-content: center; }
 .nb-add-row button { font-size: 12.5px; }

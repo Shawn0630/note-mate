@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { makeTinyPdf } from './pdftext.test.js';
 import { makePdfWithOutline } from './pdfOutline.test.js';
+import { readZip } from '../src/zipStore.js';
 
 process.env.NODE_ENV = 'test';
 const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'nm-ai-note-'));
@@ -244,6 +245,136 @@ test('POST export-cells: unknown project is a 404 and writes nothing', async () 
     notebook: fixtureNotebook(), name: 'a.ipynb', cells: [1],
   });
   assert.equal(status, 404);
+  await assert.rejects(fs.stat(path.join(tmp, 'projects', 'missing-project')));
+});
+
+// --- export-notebook (whole notebook download) ------------------------------
+
+const postRaw = async (slug, path, body) => {
+  const res = await fetch(`${base}/api/projects/${slug}${path}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  return {
+    status: res.status,
+    contentType: res.headers.get('content-type') || '',
+    disposition: res.headers.get('content-disposition') || '',
+    buf: Buffer.from(await res.arrayBuffer()),
+  };
+};
+
+function richNotebook() {
+  return {
+    nbformat: 4,
+    nbformat_minor: 5,
+    metadata: { kernelspec: { language: 'python' }, language_info: { name: 'python' } },
+    cells: [
+      { cell_type: 'markdown', metadata: {}, source: '# Whole\n\nIntro text.' },
+      {
+        cell_type: 'code', execution_count: 1, metadata: {}, source: 'print("hi")\n1 + 2',
+        outputs: [
+          { output_type: 'stream', name: 'stdout', text: 'hi\n' },
+          { output_type: 'execute_result', execution_count: 1, metadata: {}, data: { 'text/plain': '3' } },
+        ],
+      },
+      {
+        cell_type: 'code', execution_count: 2, metadata: {}, source: 'raise ValueError("bad")',
+        outputs: [{
+          output_type: 'error', ename: 'ValueError', evalue: 'bad',
+          traceback: ['\u001b[0;31mValueError\u001b[0m: bad'],
+        }],
+      },
+    ],
+  };
+}
+
+test('POST export-notebook ipynb: attachment preserves cells, outputs, metadata', async () => {
+  const notebook = richNotebook();
+  const { status, contentType, disposition, buf } = await postRaw(
+    'fixture-book', '/export-notebook', { notebook, name: 'whole.ipynb', format: 'ipynb' },
+  );
+  assert.equal(status, 200, buf.toString());
+  assert.match(contentType, /application\/x-ipynb\+json/);
+  assert.match(disposition, /attachment; filename="whole\.ipynb"/);
+  assert.deepEqual(JSON.parse(buf.toString('utf8')), notebook);
+});
+
+test('POST export-notebook markdown without plots: bare .md with all outputs', async () => {
+  const { status, contentType, disposition, buf } = await postRaw(
+    'fixture-book', '/export-notebook', { notebook: richNotebook(), name: 'whole.ipynb', format: 'markdown' },
+  );
+  assert.equal(status, 200, buf.toString());
+  assert.match(contentType, /text\/markdown/);
+  assert.match(disposition, /attachment; filename="whole\.md"/);
+  const md = buf.toString('utf8');
+  assert.match(md, /# whole/);
+  assert.match(md, /Intro text\./);
+  assert.match(md, /```python\nprint\("hi"\)/);
+  assert.match(md, /```\nhi\n```/); // stdout
+  assert.match(md, /```\n3\n```/); // execute_result
+  assert.match(md, /\*\*error:\*\*\n\n```\nValueError: bad\n```/);
+  assert.doesNotMatch(md, /\u001b/);
+});
+
+test('POST export-notebook markdown with plots: ZIP of <base>.md + assets/, plot also written to notes/assets', async () => {
+  const { status, contentType, disposition, buf } = await postRaw(
+    'fixture-book', '/export-notebook',
+    { notebook: fixtureNotebook(), name: '1_1_Test.ipynb', format: 'markdown' },
+  );
+  assert.equal(status, 200, buf.toString());
+  assert.match(contentType, /application\/zip/);
+  assert.match(disposition, /attachment; filename="1_1_Test\.zip"/);
+  const entries = readZip(buf);
+  assert.equal(entries.length, 2);
+  assert.equal(entries[0].name, '1_1_Test.md');
+  const md = entries[0].data.toString('utf8');
+  assert.match(md, /# Lab/);
+  assert.match(md, /```\n\[0 1 2\]\n```/);
+  const plot = entries[1];
+  assert.match(plot.name, /^assets\/1_1_Test-cell-3-[0-9a-f]{8}\.png$/);
+  assert.equal(plot.data.toString('base64'), PNG_1X1);
+  // The markdown's relative link names exactly the bundled file.
+  assert.ok(md.includes(`](${plot.name})`), md);
+  // And the same file landed under notes/assets/ (export-cells dedupe path).
+  const onDisk = await fs.readFile(
+    path.join(projectDir, 'notes', 'assets', path.basename(plot.name)),
+  );
+  assert.equal(onDisk.toString('base64'), PNG_1X1);
+});
+
+test('POST export-notebook: >200 cells exports whole (no cap)', async () => {
+  const notebook = {
+    nbformat: 4, nbformat_minor: 5,
+    metadata: { language_info: { name: 'python' } },
+    cells: Array.from({ length: 250 }, (_, i) => ({
+      cell_type: 'markdown', metadata: {}, source: `cell ${i}`,
+    })),
+  };
+  const { status, buf } = await postRaw(
+    'fixture-book', '/export-notebook', { notebook, name: 'big.ipynb', format: 'markdown' },
+  );
+  assert.equal(status, 200, buf.toString());
+  assert.match(buf.toString('utf8'), /cell 249/);
+});
+
+test('POST export-notebook: 400s — bad format, bad name, bad notebook; 404 unknown project', async () => {
+  const cases = [
+    [{ notebook: richNotebook(), name: 'a.ipynb', format: 'pdf' }, /format must be/],
+    [{ notebook: richNotebook(), name: 'a.ipynb' }, /format must be/],
+    [{ notebook: richNotebook(), name: '../evil.ipynb', format: 'ipynb' }, /\.ipynb file name/],
+    [{ notebook: { nbformat: 4 }, name: 'a.ipynb', format: 'ipynb' }, /missing nbformat or cells array/],
+    [{ notebook: null, name: 'a.ipynb', format: 'markdown' }, /notebook \(object\)/],
+  ];
+  for (const [body, re] of cases) {
+    const { status, buf } = await postRaw('fixture-book', '/export-notebook', body);
+    assert.equal(status, 400, buf.toString());
+    assert.match(JSON.parse(buf.toString('utf8')).error, re);
+  }
+  const missing = await postRaw('missing-project', '/export-notebook', {
+    notebook: richNotebook(), name: 'a.ipynb', format: 'ipynb',
+  });
+  assert.equal(missing.status, 404);
   await assert.rejects(fs.stat(path.join(tmp, 'projects', 'missing-project')));
 });
 
