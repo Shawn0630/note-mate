@@ -1,13 +1,15 @@
-// Export selected notebook code cells to Markdown — DETERMINISTIC, no LLM.
+// Export notebook cells to Markdown — DETERMINISTIC, no LLM.
 //
-// The user picks code cells in an ipynb notebook (checkbox per cell); the
-// export renders them as markdown: a `### Cell N` heading, the source as a
-// fenced code block, stdout/stderr as output blocks, and plot images as
-// relative `![...](assets/...)` links. Plot PNGs are saved as FILES under
-// notes/assets/ (never base64 blobs in the note), named
-// `<notebook>-cell-<n>-<hash8>.png` where hash8 is the first 8 hex chars of
-// the SHA-256 of the PNG bytes — re-exporting unchanged content reuses the
-// same file instead of duplicating it.
+// The user picks code cells in an ipynb notebook (checkbox per cell), or
+// exports the whole notebook; the export renders markdown: a `### Cell N`
+// heading per code cell, the source as a fenced code block, then every
+// output in the order it appears in cell.outputs — stdout/stderr blocks,
+// execute_result / display_data text/plain blocks, error tracebacks (ANSI
+// codes stripped), and plot images as relative `![...](assets/...)` links.
+// Plot PNGs are saved as FILES under notes/assets/ (never base64 blobs in
+// the note), named `<notebook>-cell-<n>-<hash8>.png` where hash8 is the
+// first 8 hex chars of the SHA-256 of the PNG bytes — re-exporting
+// unchanged content reuses the same file instead of duplicating it.
 //
 // The export is a proposal: the client shows a preview with [Insert into
 // note] (appends under the current chapter's ## heading in notes.md, via
@@ -17,6 +19,22 @@
 import crypto from 'node:crypto';
 
 export const MAX_EXPORT_CELLS = 200;
+
+// Whole-notebook export has NO cell cap: real notebooks run past 200
+// cells, and the request-body limit already bounds the payload. The cap
+// above only guards the selected-cells path (a preview/insert flow).
+
+/** Strip ANSI escape sequences (coloured tracebacks) from text. */
+// eslint-disable-next-line no-control-regex
+const ANSI_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
+export function stripAnsi(text) {
+  return String(text ?? '').replace(ANSI_RE, '');
+}
+
+/** nbformat multiline text: a string, or an array of lines. */
+function outputText(value) {
+  return Array.isArray(value) ? value.join('') : String(value ?? '');
+}
 
 /** Language for the fenced code block, from notebook metadata or request. */
 export function fenceLanguage(notebook, fallback = 'python') {
@@ -78,20 +96,56 @@ export function cellStreams(cell) {
  *   files as `assets/<fileName>` — relative to notes/notes.md.
  */
 /** Render one code cell as markdown: a `### Cell N` heading, the source
- * as a fenced block, stdout/stderr as output blocks, and plot images as
- * relative `![...](assets/...)` links. Returns {text, images}. */
+ * as a fenced block, then every output in cell.outputs order — stream
+ * blocks (consecutive same-name streams merged; stderr labelled),
+ * execute_result / display_data text/plain blocks, error tracebacks
+ * (ANSI stripped, labelled), and plot images as relative
+ * `![...](assets/...)` links. A display_data/execute_result carrying an
+ * image/png renders the image only: its text/plain sibling is the
+ * "<Figure size ...>" placeholder, not content. Returns {text, images}. */
 export function renderCodeCellMarkdown({ cell, idx, lang, base }) {
   const images = [];
   const parts = [`### Cell ${idx + 1}`, '', `\`\`\`${lang}`, cellSource(cell).trimEnd(), '```'];
-  const { stdout, stderr } = cellStreams(cell);
-  if (stdout.trim()) parts.push('', '```', stdout.trimEnd(), '```');
-  if (stderr.trim()) parts.push('', '**stderr:**', '', '```', stderr.trimEnd(), '```');
-  for (const base64 of cellImages(cell)) {
-    const hash = pngHash(base64);
-    const fileName = assetFileName(base, idx, hash);
-    images.push({ cellIndex: idx, base64, fileName });
-    parts.push('', `![Cell ${idx + 1} plot](assets/${fileName})`);
+  const outputs = Array.isArray(cell?.outputs) ? cell.outputs : [];
+  let streamName = null;
+  let streamText = '';
+  const flushStream = () => {
+    if (streamName !== null && streamText.trim()) {
+      if (streamName === 'stderr') parts.push('', '**stderr:**');
+      parts.push('', '```', streamText.trimEnd(), '```');
+    }
+    streamName = null;
+    streamText = '';
+  };
+  for (const o of outputs) {
+    if (o?.output_type === 'stream') {
+      const name = o.name === 'stderr' ? 'stderr' : 'stdout';
+      if (streamName !== null && streamName !== name) flushStream();
+      streamName = name;
+      streamText += outputText(o.text);
+      continue;
+    }
+    flushStream();
+    if (o?.output_type === 'execute_result' || o?.output_type === 'display_data') {
+      const png = o.data?.['image/png'];
+      if (png) {
+        const base64 = typeof png === 'string' ? png : String(png);
+        const fileName = assetFileName(base, idx, pngHash(base64));
+        images.push({ cellIndex: idx, base64, fileName });
+        parts.push('', `![Cell ${idx + 1} plot](assets/${fileName})`);
+      } else {
+        const text = outputText(o.data?.['text/plain']);
+        if (text.trim()) parts.push('', '```', text.trimEnd(), '```');
+      }
+    } else if (o?.output_type === 'error') {
+      const traceback = stripAnsi(outputText(o.traceback)).trimEnd();
+      const headline = [o.ename, o.evalue].filter(Boolean).join(': ');
+      const body = traceback || headline;
+      if (body.trim()) parts.push('', '**error:**', '', '```', body, '```');
+    }
+    // Unknown output types are skipped, never invented.
   }
+  flushStream();
   return { text: parts.join('\n'), images };
 }
 
@@ -137,11 +191,12 @@ export function cellsToMarkdown({ notebook, name, indices }) {
 
 /**
  * Convert a WHOLE notebook to markdown, cells in order — the project
- * export's notebook rendering (cellsToMarkdown only covers selected code
- * cells). Markdown cells go in verbatim; code cells render like the cell
- * export; raw cells go in verbatim. A `# <title>` heading leads. An empty
- * notebook yields just the heading. Returns {markdown, images} with the
- * same assets/... references as cellsToMarkdown.
+ * export's and the whole-notebook export's rendering (cellsToMarkdown
+ * only covers selected code cells). Markdown cells go in verbatim; code
+ * cells render like the cell export (all outputs included); raw cells go
+ * in verbatim. A `# <title>` heading leads. An empty notebook yields just
+ * the heading. Returns {markdown, images} with the same assets/...
+ * references as cellsToMarkdown.
  */
 export function notebookToMarkdown({ notebook, name }) {
   if (!notebook || !Array.isArray(notebook.cells)) {
@@ -149,11 +204,7 @@ export function notebookToMarkdown({ notebook, name }) {
     err.status = 400;
     throw err;
   }
-  if (notebook.cells.length > MAX_EXPORT_CELLS) {
-    const err = new Error(`at most ${MAX_EXPORT_CELLS} cells per export`);
-    err.status = 400;
-    throw err;
-  }
+  // No cell cap here (see MAX_EXPORT_CELLS): whole notebooks exceed it.
   const lang = fenceLanguage(notebook);
   const base = String(name || notebook?.metadata?.exportName || 'notebook').replace(/\.ipynb$/i, '');
   const title = base || 'notebook';

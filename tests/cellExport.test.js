@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   fenceLanguage, cellSource, pngHash, assetFileName, cellImages, cellStreams,
-  cellsToMarkdown, notebookToMarkdown,
+  cellsToMarkdown, notebookToMarkdown, stripAnsi,
 } from '../src/cellExport.js';
 
 // A 1x1 transparent PNG (valid PNG bytes, 68 bytes when decoded).
@@ -140,14 +140,97 @@ test('notebookToMarkdown: markdown-only notebook exports the text; empty noteboo
   assert.deepEqual(empty.images, []);
 });
 
-test('notebookToMarkdown: validation — bad notebook, too many cells', () => {
+test('notebookToMarkdown: validation — bad notebook; no cell cap on whole notebooks', () => {
   assert.throws(
     () => notebookToMarkdown({ notebook: null, name: 'a.ipynb' }),
     (err) => err.status === 400,
   );
-  const many = nb(Array.from({ length: 201 }, () => mdCell('x')));
+  // Whole notebooks run past the selected-cells cap (200) and export whole.
+  const many = nb(Array.from({ length: 500 }, (_, i) => mdCell(`cell ${i}`)));
+  const { markdown } = notebookToMarkdown({ notebook: many, name: 'a.ipynb' });
+  assert.match(markdown, /cell 0/);
+  assert.match(markdown, /cell 499/);
+  // The selected-cells path keeps its cap.
+  const codeMany = nb(Array.from({ length: 201 }, () => codeCell('print(1)')));
   assert.throws(
-    () => notebookToMarkdown({ notebook: many, name: 'a.ipynb' }),
+    () => cellsToMarkdown({
+      notebook: codeMany, name: 'a.ipynb',
+      indices: Array.from({ length: 201 }, (_, i) => i),
+    }),
     (err) => err.status === 400 && /at most 200/.test(err.message),
   );
+});
+
+test('stripAnsi: removes colour codes, keeps text', () => {
+  assert.equal(stripAnsi('\u001b[0;31mValueError\u001b[0m: bad'), 'ValueError: bad');
+  assert.equal(stripAnsi('plain'), 'plain');
+});
+
+test('renderCodeCellMarkdown via cellsToMarkdown: result + display text/plain outputs included', () => {
+  const notebook = nb([
+    codeCell('1 + 2', [
+      { output_type: 'execute_result', execution_count: 1, metadata: {}, data: { 'text/plain': '3' } },
+    ]),
+    codeCell('df.head()', [
+      { output_type: 'display_data', metadata: {}, data: { 'text/plain': ['   a  b\n', '0  1  2'] } },
+    ]),
+  ]);
+  const { markdown } = cellsToMarkdown({ notebook, name: 'a.ipynb', indices: [0, 1] });
+  assert.match(markdown, /### Cell 1\n\n```python\n1 \+ 2\n```\n\n```\n3\n```/);
+  assert.match(markdown, /```\n {3}a {2}b\n0 {2}1 {2}2\n```/);
+});
+
+test('display_data with image/png renders the plot only, not the <Figure> text/plain', () => {
+  const notebook = nb([
+    codeCell('plt.show()', [
+      {
+        output_type: 'display_data', metadata: {},
+        data: { 'image/png': PNG_1X1, 'text/plain': '<Figure size 640x480 with 1 Axes>' },
+      },
+    ]),
+  ]);
+  const { markdown, images } = cellsToMarkdown({ notebook, name: 'a.ipynb', indices: [0] });
+  assert.equal(images.length, 1);
+  assert.match(markdown, /!\[Cell 1 plot\]\(assets\/a-cell-1-[0-9a-f]{8}\.png\)/);
+  assert.doesNotMatch(markdown, /Figure size/);
+});
+
+test('error outputs: traceback with ANSI stripped; headline when no traceback', () => {
+  const notebook = nb([
+    codeCell('raise ValueError("bad")', [
+      {
+        output_type: 'error', ename: 'ValueError', evalue: 'bad',
+        traceback: [
+          '\u001b[0;31m---------------------------------------------------------------------------\u001b[0m\n',
+          '\u001b[0;31mValueError\u001b[0m: bad',
+        ],
+      },
+    ]),
+    codeCell('boom()', [
+      { output_type: 'error', ename: 'NameError', evalue: "name 'boom' is not defined", traceback: [] },
+    ]),
+  ]);
+  const { markdown } = cellsToMarkdown({ notebook, name: 'a.ipynb', indices: [0, 1] });
+  assert.match(markdown, /\*\*error:\*\*\n\n```\n-+\nValueError: bad\n```/);
+  assert.doesNotMatch(markdown, /\u001b/);
+  assert.match(markdown, /\*\*error:\*\*\n\n```\nNameError: name 'boom' is not defined\n```/);
+});
+
+test('outputs render in cell.outputs order; consecutive same-name streams merge', () => {
+  const notebook = nb([
+    codeCell('run()', [
+      { output_type: 'stream', name: 'stdout', text: 'first\n' },
+      { output_type: 'stream', name: 'stdout', text: 'second\n' },
+      { output_type: 'execute_result', execution_count: 1, metadata: {}, data: { 'text/plain': '42' } },
+      { output_type: 'stream', name: 'stderr', text: 'late warning\n' },
+      { output_type: 'stream', name: 'stdout', text: 'after\n' },
+    ]),
+  ]);
+  const { markdown } = cellsToMarkdown({ notebook, name: 'a.ipynb', indices: [0] });
+  const order = ['first\nsecond', '42', 'late warning', 'after']
+    .map((s) => markdown.indexOf(s));
+  assert.ok(order.every((i) => i >= 0), markdown);
+  assert.deepEqual(order, [...order].sort((a, b) => a - b));
+  // The two leading stdout chunks are ONE block, not two fences.
+  assert.match(markdown, /```\nfirst\nsecond\n```/);
 });
