@@ -8232,6 +8232,84 @@ let nbStopForceArmed = false;
 let nbStopForceSent = false;
 let nbStopArmTimer = null;
 
+/* Per-cell run visualization. A Python run sequence (Run all / Run all
+   above) records its cells here: the executing cell's card is
+   highlighted with a Running… label in its head row, finished cells
+   carry ✓, cells still to come are dimmed with a Queued label. The
+   pane never auto-scrolls (his call): a toolbar jump button
+   (↓ Cell N) appears while a run is in progress and scrolls to the
+   executing cell only when clicked. A single-cell Run
+   gets the highlight + label only (no ✓/Queued, no scrolling — he
+   just clicked it). State lives only for the run: it is keyed to the
+   notebook it started in, so switching notebooks shows no markers
+   there, and the sequence end (finish, error, interrupt) clears
+   everything. JS/Java runs are one-shot with no per-cell sequence,
+   so they get no markers, like Stop. */
+let nbRunProgress = null; // {key, cells, done, current, position, total, statusEls, mirroredToolbar}
+let nbRunVisualKey = null; // notebook the queue head belongs to
+
+/* Scroll the notebook pane (never the page) so cell idx sits near
+   the top. Only ever called from the jump button — runs never move
+   the view on their own. */
+function scrollNbCellIntoView(idx) {
+  const body = $('#notebook-body', view);
+  const cellEl = $(`#nb-cells .nb-cell[data-nb-index="${idx}"]`);
+  if (!body || !cellEl) return false;
+  const top = Math.max(0,
+    body.scrollTop + cellEl.getBoundingClientRect().top
+    - body.getBoundingClientRect().top - 12);
+  body.scrollTo({ top, behavior: 'smooth' });
+  return true;
+}
+
+/* The toolbar jump button: scroll to the executing cell (the run
+   queue's head — a sequence's current cell or a single-cell run). */
+function jumpToRunningNbCell() {
+  if (!nbRunQueue.length || nbRunVisualKey !== notebookKey()) return;
+  scrollNbCellIntoView(nbRunQueue[0]);
+}
+
+function syncNbRunVisual() {
+  const key = notebookKey();
+  const runningIdx = (nbRunQueue.length && nbRunVisualKey === key) ? nbRunQueue[0] : null;
+  const progress = (nbRunProgress && nbRunProgress.key === key) ? nbRunProgress : null;
+  $$('#nb-cells .nb-cell').forEach((cellEl) => {
+    const idx = Number(cellEl.dataset.nbIndex);
+    const isRunning = idx === runningIdx;
+    const isDone = !!progress && progress.done.has(idx);
+    const isQueued = !!progress && !isDone && !isRunning && progress.cells.includes(idx);
+    cellEl.classList.toggle('nb-cell-running', isRunning);
+    cellEl.classList.toggle('nb-cell-done', isDone);
+    cellEl.classList.toggle('nb-cell-queued', isQueued);
+    const marker = $('[data-cell-run-state]', cellEl);
+    if (marker) {
+      marker.textContent = isRunning ? 'Running…' : isDone ? '✓' : isQueued ? 'Queued' : '';
+    }
+  });
+  // Jump button: visible only while a cell executes in this
+  // notebook, labelled with its number as the sequence advances.
+  const jumpBtn = $('#nb-jump-running', view);
+  if (jumpBtn) {
+    jumpBtn.hidden = runningIdx == null;
+    jumpBtn.disabled = runningIdx == null;
+    if (runningIdx != null) jumpBtn.textContent = `↓ Cell ${runningIdx + 1}`;
+  }
+  // Progress text on the run status (the toolbar's, plus the cell
+  // status Run all above reports into). A re-render mid-run replaces
+  // the toolbar element, so re-collect it.
+  if (progress && progress.current != null) {
+    const toolbar = $('#nb-runall-status', view);
+    if (toolbar && !progress.statusEls.includes(toolbar)) {
+      progress.statusEls.push(toolbar);
+      if (!progress.mirroredToolbar) progress.mirroredToolbar = toolbar;
+    }
+    const text = `Running cell ${progress.current + 1} (${progress.position}/${progress.total})`;
+    progress.statusEls.forEach((el) => {
+      if (el.isConnected) el.textContent = text;
+    });
+  }
+}
+
 function syncNbStopButtons() {
   const runningIdx = nbRunQueue.length ? nbRunQueue[0] : null;
   $$('#nb-cells [data-cell-stop]').forEach((btn) => {
@@ -8248,10 +8326,14 @@ function syncNbStopButtons() {
       : 'Stop this cell (session and variables survive)';
     btn.disabled = nbStopForceSent;
   });
+  syncNbRunVisual();
 }
 
 function beginNbRun(context, cellIdx) {
-  if (nbRunQueue.length === 0) nbRunContext = context;
+  if (nbRunQueue.length === 0) {
+    nbRunContext = context;
+    nbRunVisualKey = notebookKey();
+  }
   nbRunQueue.push(cellIdx);
   syncNbStopButtons();
 }
@@ -8264,7 +8346,10 @@ function endNbRun() {
   nbStopForceSent = false;
   if (nbStopArmTimer) clearTimeout(nbStopArmTimer);
   nbStopArmTimer = null;
-  if (nbRunQueue.length === 0) nbRunContext = null;
+  if (nbRunQueue.length === 0) {
+    nbRunContext = null;
+    nbRunVisualKey = null;
+  }
   syncNbStopButtons();
 }
 
@@ -8322,20 +8407,54 @@ async function runNotebookCells(list, statusEl, options = {}) {
       // One request per cell, in order: the client knows which cell
       // is executing (its ■ Stop replaces ▶ Run), outputs land
       // progressively, and an interrupt/error stops the sequence at
-      // that cell. {restart: true} rides the first cell only.
+      // that cell. {restart: true} rides the first cell only. The
+      // progress state drives the per-cell markers/highlight; the
+      // toolbar status mirrors the cell status Run all above reports
+      // into, so progress is visible from the top of the pane either
+      // way. The view never moves on its own — the toolbar jump
+      // button (↓ Cell N) is the only scroll.
       const context = notebookExecuteContext();
-      for (let k = 0; k < list.length; k++) {
-        const { nbIndex, cell } = list[k];
-        beginNbRun(context, nbIndex);
-        let r;
-        try {
-          r = await runCode(lang, nbCellSource(cell), context,
-            { restart: options.restart === true && k === 0 });
-        } finally {
-          endNbRun();
+      const toolbarStatus = $('#nb-runall-status', view);
+      nbRunProgress = {
+        key: notebookKey(),
+        cells: list.map(({ nbIndex }) => nbIndex),
+        done: new Set(),
+        current: null,
+        position: 0,
+        total: list.length,
+        statusEls: [...new Set([statusEl, toolbarStatus].filter(Boolean))],
+        mirroredToolbar: toolbarStatus && toolbarStatus !== statusEl ? toolbarStatus : null,
+      };
+      syncNbRunVisual();
+      try {
+        for (let k = 0; k < list.length; k++) {
+          const { nbIndex, cell } = list[k];
+          nbRunProgress.current = nbIndex;
+          nbRunProgress.position = k + 1;
+          syncNbRunVisual();
+          beginNbRun(context, nbIndex);
+          let r;
+          try {
+            r = await runCode(lang, nbCellSource(cell), context,
+              { restart: options.restart === true && k === 0 });
+          } finally {
+            endNbRun();
+          }
+          applyResult(list[k], r);
+          nbRunProgress.done.add(nbIndex);
+          nbRunProgress.current = null;
+          syncNbRunVisual();
+          if (failed != null) break; // later cells keep previous outputs
         }
-        applyResult(list[k], r);
-        if (failed != null) break; // later cells keep previous outputs
+      } finally {
+        // Sequence over (finish, error or interrupt): markers and
+        // highlight clear; the summary text below owns the status.
+        const mirrored = nbRunProgress.mirroredToolbar;
+        if (mirrored && mirrored.textContent.startsWith('Running cell ')) {
+          mirrored.textContent = '';
+        }
+        nbRunProgress = null;
+        syncNbRunVisual();
       }
     } else {
       // JavaScript: one one-shot request, cells share one scope.
@@ -9040,6 +9159,7 @@ function renderIpynbBody(body) {
   const runAllRow = `
     <div class="nb-runall-row">
       <span class="save-status" id="nb-runall-status"></span>
+      <button type="button" id="nb-jump-running" title="Jump to the running cell" hidden>↓ Cell 1</button>
       <button type="button" id="nb-export-ipynb"
         title="Download this notebook as a .ipynb file">Export .ipynb</button>
       <button type="button" id="nb-export-markdown"
@@ -9050,6 +9170,10 @@ function renderIpynbBody(body) {
         title="Run all code cells top to bottom in one shared session">▶ Run all</button>`}
     </div>`;
   body.innerHTML = `${runAllRow}<div class="nb-cells" id="nb-cells"></div>`;
+  const jumpRunningBtn = $('#nb-jump-running', body);
+  if (jumpRunningBtn) {
+    jumpRunningBtn.addEventListener('click', jumpToRunningNbCell);
+  }
   const exportIpynbBtn = $('#nb-export-ipynb', body);
   if (exportIpynbBtn) {
     exportIpynbBtn.addEventListener('click', () => exportWholeNotebook('ipynb'));
@@ -9137,7 +9261,7 @@ function renderIpynbBody(body) {
       // Delete removes it.
       cellEl.innerHTML = `
       <div class="nb-cell-card">
-        <div class="nb-cell-head"><span class="nb-cell-num">#${idx + 1}</span><label class="nb-export-check" title="Select for Markdown export">
+        <div class="nb-cell-head"><span class="nb-cell-num">#${idx + 1}</span><span class="nb-run-state" data-cell-run-state="${idx}"></span><label class="nb-export-check" title="Select for Markdown export">
             <input type="checkbox" data-cell-select="${idx}" ${state.exportSelection.has(idx) ? 'checked' : ''}> Export</label>
           <span>Code · ${esc(lang)}</span><span class="spacer"></span>
           <button type="button" class="rail-btn rail-btn-ai" data-cell-ai="${idx}" title="Ask Code AI about this cell">✨ AI</button>

@@ -1153,6 +1153,29 @@ input[type="text"].files-row-input {
 }
 .nb-cell-head .spacer { flex: 1; }
 .nb-cell-num { font-variant-numeric: tabular-nums; color: var(--ink); }
+/* Per-cell run state (Python sequences + single-cell Run): the
+   executing card is outlined/glowing with a Running… label, finished
+   cells carry ✓, queued cells dim with a Queued label. Theme tokens
+   only, so light and dark both work. */
+.nb-run-state { text-transform: none; letter-spacing: 0; font-size: 11.5px; }
+.nb-run-state:empty { display: none; }
+.nb-cell-running > .nb-cell-card {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  box-shadow: 0 0 0 4px var(--accent-soft);
+}
+.nb-cell-running .nb-cell-head { background: var(--accent-soft); color: var(--ink); }
+.nb-cell-running .nb-run-state { color: var(--accent); }
+.nb-cell-done .nb-run-state { color: var(--ok); }
+.nb-cell-queued > .nb-cell-card { opacity: .62; }
+.nb-cell-queued .nb-run-state { color: var(--ink-faint); }
+/* Jump-to-running-cell button: only in the toolbar while a run is
+   in progress (hidden otherwise, synced with the run state). */
+#nb-jump-running {
+  border-color: var(--accent);
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
 .nb-cell-head button { font-size: 12px; padding: 2px 8px; }
 .nb-cell .md-preview { padding: 12px 16px; }
 .nb-code-source {
