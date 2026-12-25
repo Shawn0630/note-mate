@@ -34,6 +34,9 @@
                                               Python runs in a persistent per-notebook
                                               session (ad-hoc Runs keep context); Run all
                                               above sends {restart:true} to rebuild it first.
+   - POST   /api/execute/interrupt            {notebook:{slug,path}, force?}
+                                              → {interrupted, force, running}
+                                              (Stop: SIGINT; force kills the session)
 */
 import * as pdfjsLib from './vendor/pdfjs/pdf.mjs';
 import {
@@ -7883,9 +7886,10 @@ function notebookExecuteContext() {
   return { slug: state.project.slug, path: notebookPath() };
 }
 
-async function runCode(language, code, notebook) {
+async function runCode(language, code, notebook, options = {}) {
   const body = { language, code };
   if (notebook) body.notebook = notebook;
+  if (options.restart) body.restart = true;
   return apiJson('/api/execute', 'POST', body);
 }
 
@@ -8210,11 +8214,90 @@ function codeCellsUpTo(idx) {
   return list;
 }
 
+/* Cell Stop button (Python notebooks only — JS/Java runs are
+   one-shot, no session to interrupt). While a cell executes, ■ Stop
+   replaces its ▶ Run button in the same spot (a Run all sequence
+   moves it from cell to cell); idle cells show ▶ Run. First click
+   interrupts (SIGINT → KeyboardInterrupt, session + variables
+   survive) and stops the sequence at that cell; if the run is still
+   going 3s later the same button becomes ■ Force stop (kill +
+   restart the session, variables lost) for code that ignores
+   SIGINT. Runs serialize server-side per session, so the executing
+   cell is the head of nbRunQueue. The run's notebook context is
+   captured at run start, so Stop always targets the session that is
+   actually running. */
+let nbRunQueue = []; // cell indexes, head = executing now
+let nbRunContext = null;
+let nbStopForceArmed = false;
+let nbStopForceSent = false;
+let nbStopArmTimer = null;
+
+function syncNbStopButtons() {
+  const runningIdx = nbRunQueue.length ? nbRunQueue[0] : null;
+  $$('#nb-cells [data-cell-stop]').forEach((btn) => {
+    const idx = Number(btn.dataset.cellStop);
+    const active = idx === runningIdx;
+    btn.hidden = !active;
+    // Stop takes the Run button's place while the cell executes.
+    const runBtn = $(`#nb-cells [data-cell-run="${idx}"]`);
+    if (runBtn) runBtn.hidden = active;
+    if (!active) return;
+    btn.textContent = nbStopForceArmed ? '■ Force stop' : '■ Stop';
+    btn.title = nbStopForceArmed
+      ? 'Kill and restart the session (variables will be lost)'
+      : 'Stop this cell (session and variables survive)';
+    btn.disabled = nbStopForceSent;
+  });
+}
+
+function beginNbRun(context, cellIdx) {
+  if (nbRunQueue.length === 0) nbRunContext = context;
+  nbRunQueue.push(cellIdx);
+  syncNbStopButtons();
+}
+
+function endNbRun() {
+  nbRunQueue.shift();
+  // Force-stop escalation belongs to the cell that just finished;
+  // the next cell starts again from a plain Stop.
+  nbStopForceArmed = false;
+  nbStopForceSent = false;
+  if (nbStopArmTimer) clearTimeout(nbStopArmTimer);
+  nbStopArmTimer = null;
+  if (nbRunQueue.length === 0) nbRunContext = null;
+  syncNbStopButtons();
+}
+
+async function stopNbRun() {
+  if (!nbRunContext || nbRunQueue.length === 0) return;
+  const force = nbStopForceArmed;
+  if (force) {
+    nbStopForceSent = true;
+    syncNbStopButtons();
+  } else {
+    // Still running 3s after the interrupt: offer the force stop.
+    if (nbStopArmTimer) clearTimeout(nbStopArmTimer);
+    nbStopArmTimer = setTimeout(() => {
+      nbStopArmTimer = null;
+      if (nbRunQueue.length > 0) {
+        nbStopForceArmed = true;
+        syncNbStopButtons();
+      }
+    }, 3000);
+  }
+  try {
+    await apiJson('/api/execute/interrupt', 'POST', { notebook: nbRunContext, force });
+  } catch { /* the run's own result reports what happened */ }
+}
+
 /* Run a list of code cells [{nbIndex, cell}] in one shared session and
-   apply the per-cell results in place. Skipped cells (after an error)
-   keep their previous outputs. Saves the notebook once at the end. All
-   run buttons are disabled while a run-all is in flight so a concurrent
-   single-cell run cannot race the save. With {restart: true} (Run all
+   apply the per-cell results in place. Skipped cells (after an error
+   or a Stop interrupt) keep their previous outputs. Saves the
+   notebook once at the end. All run buttons are disabled while a
+   run-all is in flight so a concurrent single-cell run cannot race
+   the save. Python runs one request per cell (the executing cell's
+   ■ Stop replaces its ▶ Run; outputs land progressively); JavaScript
+   keeps the one-shot cells mode. With {restart: true} (Run all
    above) the Python session is restarted first. */
 async function runNotebookCells(list, statusEl, options = {}) {
   if (!list.length) return;
@@ -8224,18 +8307,44 @@ async function runNotebookCells(list, statusEl, options = {}) {
   btns.forEach((b) => { b.disabled = true; });
   if (statusEl) statusEl.textContent = 'Running…';
   try {
-    const { results, sessionRestarted } = await runCells(lang, list.map(({ cell }) => nbCellSource(cell)), notebookExecuteContext(), options);
     let ran = 0;
     let failed = null;
-    list.forEach(({ nbIndex, cell }, k) => {
-      const r = results[k];
-      if (!r || r.skipped) return;
+    let sessionRestarted = false;
+    const applyResult = ({ nbIndex, cell }, r) => {
       ran += 1;
+      if (r.sessionRestarted) sessionRestarted = true;
       cell.outputs = outputsFromExecuteResult(r);
       cell.execution_count = ++state.execCounter;
       renderCellOutputs($(`[data-cell-output="${nbIndex}"]`, $('#nb-cells')), cell);
       if (r.exitCode !== 0 && r.exitCode != null && failed == null) failed = nbIndex;
-    });
+    };
+    if (lang === 'python') {
+      // One request per cell, in order: the client knows which cell
+      // is executing (its ■ Stop replaces ▶ Run), outputs land
+      // progressively, and an interrupt/error stops the sequence at
+      // that cell. {restart: true} rides the first cell only.
+      const context = notebookExecuteContext();
+      for (let k = 0; k < list.length; k++) {
+        const { nbIndex, cell } = list[k];
+        beginNbRun(context, nbIndex);
+        let r;
+        try {
+          r = await runCode(lang, nbCellSource(cell), context,
+            { restart: options.restart === true && k === 0 });
+        } finally {
+          endNbRun();
+        }
+        applyResult(list[k], r);
+        if (failed != null) break; // later cells keep previous outputs
+      }
+    } else {
+      // JavaScript: one one-shot request, cells share one scope.
+      const { results } = await runCells(lang, list.map(({ cell }) => nbCellSource(cell)), notebookExecuteContext(), options);
+      list.forEach((item, k) => {
+        const r = results[k];
+        if (r && !r.skipped) applyResult(item, r);
+      });
+    }
     await saveNotebook();
     if (statusEl) {
       // Only Python has a session to restart — JavaScript runs are
@@ -8925,7 +9034,8 @@ function renderIpynbBody(body) {
   // Markdown) + Undo + Run all (Run all not for Java — cells cannot
   // share one session), at the TOP RIGHT with breathing room. Selected-
   // cell export lives at the cell level (a rail button beside each code
-  // cell). Undo covers this notebook's edits, adds, deletes and Code AI
+  // cell), as does Stop (in the running cell's foot row, Python only).
+  // Undo covers this notebook's edits, adds, deletes and Code AI
   // Applies — never runs. Disabled while its stack is empty.
   const runAllRow = `
     <div class="nb-runall-row">
@@ -9037,6 +9147,7 @@ function renderIpynbBody(body) {
         <div class="nb-cell-resize" data-cell-resize="${idx}" title="Drag to resize"><span aria-hidden="true">⋯</span></div>
         <div class="nb-cell-foot">
           <button type="button" class="run-btn" data-cell-run="${idx}">▶ Run</button>
+          ${lang === 'python' ? `<button type="button" data-cell-stop="${idx}" title="Stop this cell (session and variables survive)" hidden>■ Stop</button>` : ''}
           ${lang === 'java' ? '' : `<button type="button" class="run-btn" data-cell-run-above="${idx}" title="${lang === 'python' ? 'Restart the session, then run this cell and every code cell above it in a fresh session' : 'Run this cell and every code cell above it in one shared session'}">▶ Run all above</button>`}
           <span class="save-status" data-cell-status="${idx}"></span>
         </div>
@@ -9083,6 +9194,7 @@ function renderIpynbBody(body) {
         btn.disabled = true;
         btn.textContent = 'Running…';
         status.textContent = '';
+        if (lang === 'python') beginNbRun(notebookExecuteContext(), idx);
         try {
           const result = await runCode(lang, nbCellSource(cell), notebookExecuteContext());
           cell.outputs = outputsFromExecuteResult(result);
@@ -9094,9 +9206,12 @@ function renderIpynbBody(body) {
           renderCellOutputs($(`[data-cell-output="${idx}"]`, cellEl), cell);
           status.textContent = 'Run failed';
         }
+        if (lang === 'python') endNbRun();
         btn.disabled = false;
         btn.textContent = '▶ Run';
       });
+      const stopBtn = $(`[data-cell-stop="${idx}"]`, cellEl);
+      if (stopBtn) stopBtn.addEventListener('click', () => stopNbRun());
       const runAboveBtn = $(`[data-cell-run-above="${idx}"]`, cellEl);
       if (runAboveBtn) {
         runAboveBtn.addEventListener('click', async (e) => {
@@ -9173,6 +9288,7 @@ function renderIpynbBody(body) {
     }
     wrap.appendChild(emptyRow);
   }
+  syncNbStopButtons(); // a re-render mid-run keeps the live Stop state
   // Fit every cell editor NOW that the cells are in the DOM: measuring
   // scrollHeight before appendChild returns 0, so the per-cell fit
   // above could never run at render time — only the input listener
