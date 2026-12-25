@@ -1335,7 +1335,18 @@ input[type="text"].files-row-input {
 }
 .nb-output img { max-width: 100%; display: block; margin-top: 8px; background: #fff; }
 .nb-output:empty { display: none; }
-.nb-runall-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: flex-end; padding: 10px 14px 12px; }
+/* Sticky at the notebook pane's top: Export / Undo / Run all, and
+   while a cell executes the ↓ Cell N jump + ■ Stop, stay reachable
+   however far down the cells he has scrolled. z-index 10 sits above
+   cell cards (code textarea z-index 1) and below floating panes'
+   menus/modals (2000) and the completion popup (2100). */
+.nb-runall-row {
+  position: sticky; top: 0; z-index: 10;
+  display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: flex-end;
+  padding: 10px 14px 12px;
+  background: var(--paper);
+  border-bottom: 1px solid var(--line);
+}
 .nb-runall-row #nb-runall-status { margin-right: auto; }
 .nb-add-row { display: flex; gap: 8px; justify-content: center; }
 .nb-add-row button { font-size: 12.5px; }

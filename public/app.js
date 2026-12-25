@@ -8228,6 +8228,7 @@ function codeCellsUpTo(idx) {
    actually running. */
 let nbRunQueue = []; // cell indexes, head = executing now
 let nbRunContext = null;
+let nbRunBusyCount = 0; // run sequences + single-cell runs in flight
 let nbStopForceArmed = false;
 let nbStopForceSent = false;
 let nbStopArmTimer = null;
@@ -8255,9 +8256,13 @@ function scrollNbCellIntoView(idx) {
   const body = $('#notebook-body', view);
   const cellEl = $(`#nb-cells .nb-cell[data-nb-index="${idx}"]`);
   if (!body || !cellEl) return false;
+  // The sticky toolbar row overlays the pane top; land the cell
+  // below it, not underneath.
+  const row = $('.nb-runall-row', body);
+  const offset = (row ? row.getBoundingClientRect().height : 0) + 12;
   const top = Math.max(0,
     body.scrollTop + cellEl.getBoundingClientRect().top
-    - body.getBoundingClientRect().top - 12);
+    - body.getBoundingClientRect().top - offset);
   body.scrollTo({ top, behavior: 'smooth' });
   return true;
 }
@@ -8312,9 +8317,12 @@ function syncNbRunVisual() {
 
 function syncNbStopButtons() {
   const runningIdx = nbRunQueue.length ? nbRunQueue[0] : null;
+  // Stop/jump belong to the notebook the run started in; switching
+  // notebooks mid-run shows neither there.
+  const inRunNotebook = runningIdx != null && nbRunVisualKey === notebookKey();
   $$('#nb-cells [data-cell-stop]').forEach((btn) => {
     const idx = Number(btn.dataset.cellStop);
-    const active = idx === runningIdx;
+    const active = inRunNotebook && idx === runningIdx;
     btn.hidden = !active;
     // Stop takes the Run button's place while the cell executes.
     const runBtn = $(`#nb-cells [data-cell-run="${idx}"]`);
@@ -8326,6 +8334,34 @@ function syncNbStopButtons() {
       : 'Stop this cell (session and variables survive)';
     btn.disabled = nbStopForceSent;
   });
+  // Toolbar Stop mirrors the executing cell's Stop exactly — same
+  // state machine (nbStopForceArmed/Sent, shared escalation timer in
+  // stopNbRun), so whichever he clicks, both reflect it. It lives in
+  // the sticky toolbar row, reachable when the executing cell is
+  // off-screen; visible under the same rule as the jump button.
+  const toolbarStop = $('#nb-stop-running', view);
+  if (toolbarStop) {
+    toolbarStop.hidden = !inRunNotebook;
+    if (inRunNotebook) {
+      toolbarStop.textContent = nbStopForceArmed ? '■ Force stop' : '■ Stop';
+      toolbarStop.title = nbStopForceArmed
+        ? 'Kill and restart the session (variables will be lost)'
+        : 'Stop the running cell (session and variables survive)';
+      toolbarStop.disabled = nbStopForceSent;
+    }
+  }
+  // No run button is clickable while any run is in flight: a sequence
+  // disables them all (not just the ones present at its start — a
+  // mid-run re-render must not resurrect enabled ones), and a
+  // single-cell run disables the other cells' Run / Run all above so
+  // nothing queues behind it server-side.
+  const busy = nbRunBusyCount > 0 || nbRunQueue.length > 0;
+  $$('#nb-cells .run-btn, #nb-run-all').forEach((b) => { b.disabled = busy; });
+  const undoBtn = $('#nb-undo', view);
+  if (undoBtn) {
+    if (busy) undoBtn.disabled = true;
+    else syncNbUndoButton(); // back to following its stack
+  }
   syncNbRunVisual();
 }
 
@@ -8388,8 +8424,8 @@ async function runNotebookCells(list, statusEl, options = {}) {
   if (!list.length) return;
   const lang = state.activeNotebook?.metadata?.language_info?.name
     || state.activeNotebook?.metadata?.kernelspec?.language || 'python';
-  const btns = $$('#nb-cells .run-btn, #nb-run-all, #nb-undo');
-  btns.forEach((b) => { b.disabled = true; });
+  nbRunBusyCount += 1;
+  syncNbStopButtons(); // every run button disabled for the sequence
   if (statusEl) statusEl.textContent = 'Running…';
   try {
     let ran = 0;
@@ -8478,7 +8514,8 @@ async function runNotebookCells(list, statusEl, options = {}) {
   } catch (err) {
     if (statusEl) statusEl.textContent = `Run failed: ${err.message}`;
   } finally {
-    btns.forEach((b) => { b.disabled = false; });
+    nbRunBusyCount -= 1;
+    syncNbStopButtons();
     syncNbUndoButton(); // Undo's disabled state follows its stack, not the run
   }
 }
@@ -9153,13 +9190,16 @@ function renderIpynbBody(body) {
   // Markdown) + Undo + Run all (Run all not for Java — cells cannot
   // share one session), at the TOP RIGHT with breathing room. Selected-
   // cell export lives at the cell level (a rail button beside each code
-  // cell), as does Stop (in the running cell's foot row, Python only).
+  // cell). Stop sits in the running cell's foot row (Python only),
+  // mirrored in this row while a cell executes; the row is sticky, so
+  // Stop and the ↓ Cell N jump stay reachable scrolled down.
   // Undo covers this notebook's edits, adds, deletes and Code AI
   // Applies — never runs. Disabled while its stack is empty.
   const runAllRow = `
     <div class="nb-runall-row">
       <span class="save-status" id="nb-runall-status"></span>
       <button type="button" id="nb-jump-running" title="Jump to the running cell" hidden>↓ Cell 1</button>
+      <button type="button" id="nb-stop-running" title="Stop the running cell (session and variables survive)" hidden>■ Stop</button>
       <button type="button" id="nb-export-ipynb"
         title="Download this notebook as a .ipynb file">Export .ipynb</button>
       <button type="button" id="nb-export-markdown"
@@ -9173,6 +9213,10 @@ function renderIpynbBody(body) {
   const jumpRunningBtn = $('#nb-jump-running', body);
   if (jumpRunningBtn) {
     jumpRunningBtn.addEventListener('click', jumpToRunningNbCell);
+  }
+  const stopRunningBtn = $('#nb-stop-running', body);
+  if (stopRunningBtn) {
+    stopRunningBtn.addEventListener('click', () => stopNbRun());
   }
   const exportIpynbBtn = $('#nb-export-ipynb', body);
   if (exportIpynbBtn) {
@@ -9318,7 +9362,9 @@ function renderIpynbBody(body) {
         btn.disabled = true;
         btn.textContent = 'Running…';
         status.textContent = '';
+        nbRunBusyCount += 1; // other cells' run buttons disabled too
         if (lang === 'python') beginNbRun(notebookExecuteContext(), idx);
+        else syncNbStopButtons();
         try {
           const result = await runCode(lang, nbCellSource(cell), notebookExecuteContext());
           cell.outputs = outputsFromExecuteResult(result);
@@ -9330,7 +9376,9 @@ function renderIpynbBody(body) {
           renderCellOutputs($(`[data-cell-output="${idx}"]`, cellEl), cell);
           status.textContent = 'Run failed';
         }
+        nbRunBusyCount -= 1;
         if (lang === 'python') endNbRun();
+        else syncNbStopButtons();
         btn.disabled = false;
         btn.textContent = '▶ Run';
       });
