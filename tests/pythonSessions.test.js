@@ -131,6 +131,73 @@ test('a run past the timeout kills the session and reports the restart', async (
   assert.equal(r2.sessionRestarted, undefined, JSON.stringify(r2));
 });
 
+// Wait until a run is actually executing in the session (pending),
+// so an interrupt lands mid-cell rather than before it starts.
+const waitForPending = async (mgr, key, ms = 5000) => {
+  const start = Date.now();
+  while (!(mgr.__sessions.get(key)?.pending.size > 0)) {
+    if (Date.now() - start > ms) throw new Error(`no pending run in ${key}`);
+    await new Promise((r) => setTimeout(r, 25));
+  }
+};
+
+test('interrupt stops an infinite loop; session and variables survive', async () => {
+  const key = pythonSessionKey('sess-proj', 'loop.ipynb');
+  await manager.runCell(nb('loop.ipynb'), 'x = 41');
+  const running = manager.runCell(nb('loop.ipynb'), 'while True:\n    pass');
+  await waitForPending(manager, key);
+  await new Promise((r) => setTimeout(r, 300)); // genuinely inside the loop
+  const res = manager.interruptSession(nb('loop.ipynb'));
+  assert.deepEqual(res, { interrupted: true, force: false, running: true });
+  const r = await running;
+  assert.equal(r.exitCode, 1, JSON.stringify(r));
+  assert.match(r.stderr, /KeyboardInterrupt/);
+  assert.equal(r.sessionRestarted, undefined, JSON.stringify(r));
+  // No re-run of earlier cells needed: x is still there.
+  const after = await manager.runCell(nb('loop.ipynb'), 'x + 1');
+  assert.equal(after.exitCode, 0, JSON.stringify(after));
+  assert.equal(after.stdout, '42\n');
+});
+
+test('interrupt with nothing running is a no-op', async () => {
+  await manager.runCell(nb('idle.ipynb'), 'i = 1');
+  const res = manager.interruptSession(nb('idle.ipynb'));
+  assert.deepEqual(res, { interrupted: false, force: false, running: false });
+  const missing = manager.interruptSession(nb('never-ran.ipynb'));
+  assert.deepEqual(missing, { interrupted: false, force: false, running: false });
+  // The idle session is unharmed.
+  const r = await manager.runCell(nb('idle.ipynb'), 'i + 1');
+  assert.equal(r.stdout, '2\n');
+});
+
+test('force interrupt kills a SIGINT-ignoring cell; variables are lost', async () => {
+  const key = pythonSessionKey('sess-proj', 'stubborn.ipynb');
+  await manager.runCell(nb('stubborn.ipynb'), 'y = 1');
+  const code = 'import signal\nsignal.signal(signal.SIGINT, signal.SIG_IGN)\nwhile True:\n    pass';
+  const running = manager.runCell(nb('stubborn.ipynb'), code);
+  await waitForPending(manager, key);
+  await new Promise((r) => setTimeout(r, 300));
+  // Plain interrupt is ignored by the cell: still running afterwards.
+  assert.equal(manager.interruptSession(nb('stubborn.ipynb')).interrupted, true);
+  await new Promise((r) => setTimeout(r, 400));
+  assert.ok(manager.__sessions.get(key)?.pending.size > 0, 'still running after SIGINT');
+  const res = manager.interruptSession(nb('stubborn.ipynb'), { force: true });
+  assert.deepEqual(res, { interrupted: true, force: true, running: true });
+  const r = await running;
+  assert.equal(r.exitCode, 1, JSON.stringify(r));
+  assert.equal(r.sessionRestarted, true, JSON.stringify(r));
+  assert.match(r.stderr, /variables were lost/);
+  // The next run reports the loss too, and y is gone.
+  const after = await manager.runCell(nb('stubborn.ipynb'), 'y');
+  assert.equal(after.sessionRestarted, true, JSON.stringify(after));
+  assert.equal(after.exitCode, 1, JSON.stringify(after));
+  assert.match(after.stderr, /NameError/);
+  // Reported once: the run after that is clean.
+  const clean = await manager.runCell(nb('stubborn.ipynb'), 'y = 2\ny');
+  assert.equal(clean.sessionRestarted, undefined, JSON.stringify(clean));
+  assert.equal(clean.stdout, '2\n');
+});
+
 test('last-expression display: a _repr_png_ value renders as an image', async () => {
   const png1 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
   const code = [
@@ -232,6 +299,16 @@ test('HTTP: Run all above restarts first — stale state is gone', async () => {
   assert.equal(kept.json.stdout, '2\n');
 });
 
+test('HTTP: single-cell {restart: true} restarts first (per-cell sequences)', async () => {
+  const p = 'http-single-restart.ipynb';
+  const notebook = { slug: 'sess-proj', path: p };
+  await post({ language: 'python', code: 's = 5', notebook });
+  const r = await post({ language: 'python', code: 's', notebook, restart: true });
+  assert.equal(r.json.exitCode, 1, JSON.stringify(r.json));
+  assert.match(r.json.stderr, /NameError/);
+  assert.equal(r.json.sessionRestarted, undefined, JSON.stringify(r.json));
+});
+
 test('HTTP: run-all stop-on-error still marks later cells skipped', async () => {
   const p = 'http-stop.ipynb';
   const { json } = await post({
@@ -256,6 +333,41 @@ test('HTTP: a killed session reports the loss on the next run', async () => {
   const { json } = await post({ language: 'python', code: 'k', notebook: { slug: 'sess-proj', path: p } });
   assert.equal(json.sessionRestarted, true, JSON.stringify(json));
   assert.match(json.stderr, /NameError/);
+});
+
+test('HTTP: interrupt stops a running cell; variables survive', async () => {
+  const p = 'http-loop.ipynb';
+  const notebook = { slug: 'sess-proj', path: p };
+  await post({ language: 'python', code: 'x = 41', notebook });
+  const running = post({ language: 'python', code: 'while True:\n    pass', notebook });
+  await waitForPending(pythonSessions, pythonSessionKey('sess-proj', p));
+  await new Promise((r) => setTimeout(r, 300));
+  const res = await fetch(`${base}/api/execute/interrupt`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ notebook }),
+  });
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { interrupted: true, force: false, running: true });
+  const { json } = await running;
+  assert.equal(json.exitCode, 1, JSON.stringify(json));
+  assert.match(json.stderr, /KeyboardInterrupt/);
+  assert.equal(json.sessionRestarted, undefined, JSON.stringify(json));
+  const after = await post({ language: 'python', code: 'x + 1', notebook });
+  assert.equal(after.json.stdout, '42\n');
+  // Interrupt with nothing running: 200 no-op. Missing notebook: 400.
+  const idle = await fetch(`${base}/api/execute/interrupt`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ notebook }),
+  });
+  assert.deepEqual(await idle.json(), { interrupted: false, force: false, running: false });
+  const bad = await fetch(`${base}/api/execute/interrupt`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({}),
+  });
+  assert.equal(bad.status, 400);
 });
 
 test('HTTP: no notebook, single cell still runs one-shot (with display)', async () => {

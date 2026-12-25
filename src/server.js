@@ -3102,7 +3102,9 @@ app.get('/api/projects/:slug/assets/:file', async (req, res, next) => {
 // alive for later ad-hoc Runs. Toolbar Run all runs in the current
 // session (no restart). A run that finds its session died, timed out,
 // or idle-expired carries sessionRestarted: true, so the client can
-// say the earlier variables were lost.
+// say the earlier variables were lost. The toolbar Stop button posts
+// /api/execute/interrupt: SIGINT (KeyboardInterrupt, session survives),
+// escalating to a force kill that drops the session.
 //
 // Python runs may carry `notebook: {slug, path}` — the section
 // notebook the cells belong to. When that notebook was imported from
@@ -3577,6 +3579,10 @@ app.post('/api/execute', async (req, res, next) => {
     // one-shot pythonRunner.py run of the single cell.
     if (language === 'python') {
       if (req.body?.notebook) {
+        // The client runs Python sequences one cell per request (so
+        // it knows which cell is executing and can offer Stop there);
+        // Run all above sends {restart: true} on the first cell.
+        if (req.body?.restart === true) pythonSessions.restartSession(req.body.notebook);
         const result = await pythonSessions.runCell(req.body.notebook, code);
         return res.json({
           stdout: result.stdout ?? '',
@@ -3632,6 +3638,25 @@ app.post('/api/execute', async (req, res, next) => {
   } catch (err) {
     next(err);
   }
+});
+
+// Stop the cell running in a notebook's Python session (the toolbar
+// Stop button). Body {notebook: {slug, path}, force?} — the same
+// session key /api/execute uses. Default: SIGINT, the cell raises
+// KeyboardInterrupt and the session + variables survive. force: true
+// kills and drops the session (variables lost) for code that ignores
+// SIGINT. Always 200 with {interrupted, force, running}: stopping
+// when nothing runs is a no-op, not an error.
+app.post('/api/execute/interrupt', (req, res) => {
+  const notebook = req.body?.notebook;
+  if (!notebook || typeof notebook.slug !== 'string' || !notebook.slug
+    || typeof notebook.path !== 'string' || !notebook.path) {
+    return res.status(400).json({ error: 'notebook {slug, path} is required' });
+  }
+  const result = pythonSessions.interruptSession(notebook, {
+    force: req.body?.force === true,
+  });
+  return res.json(result);
 });
 
 // ---------------------------------------------------------------------------

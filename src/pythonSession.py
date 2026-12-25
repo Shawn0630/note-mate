@@ -9,7 +9,10 @@ All cells share one `__main__` namespace, so a later cell sees the
 variables an earlier one defined — ad-hoc single-cell runs keep
 context, no Run All required. The per-cell semantics (last-expression
 display, matplotlib show/harvest, PNG attribution) are exactly the
-one-shot runner's: both go through cellExec.CellRunner.
+one-shot runner's: both go through cellExec.CellRunner. The Stop
+button interrupts a running cell with SIGINT: KeyboardInterrupt is a
+BaseException, cellExec catches it and reports the traceback like any
+cell error, and the session + namespace survive.
 
 The process prints nothing to stdout except reply lines. A cell that
 raises is reported as exitCode 1 with the traceback in stderr — it
@@ -28,7 +31,16 @@ from cellExec import CellRunner
 def main():
     workdir = os.getcwd()
     runner = CellRunner(workdir)
-    for line in sys.stdin:
+    while True:
+        try:
+            line = sys.stdin.readline()
+        except KeyboardInterrupt:
+            # A Stop (SIGINT) that landed after the cell finished but
+            # before the next request: nothing is running, so there is
+            # nothing to interrupt — keep the session alive.
+            continue
+        if not line:
+            break  # stdin EOF: the server went away
         line = line.strip()
         if not line:
             continue

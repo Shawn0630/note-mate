@@ -27,6 +27,11 @@
 //   starts fresh and reports the loss the same way.
 // - Explicit restart (Run all above) destroys the session without
 //   the loss flag — the user asked for it.
+// - Interrupt (the toolbar Stop button): SIGINT to the session
+//   process, so the running cell raises KeyboardInterrupt and the
+//   session + variables survive (the Jupyter model). Force stop
+//   SIGKILLs and drops the session for code that ignores SIGINT;
+//   the interrupted run and the next run both report the loss.
 // - Sessions are in-memory only: a server restart drops them all.
 //   A session process whose stdin closes (the server went away)
 //   exits on its own, so a dead server leaves no orphans — unless a
@@ -284,6 +289,40 @@ export function createPythonSessionManager({
     return { restarted: true, hadSession: !!session };
   }
 
+  // Stop the cell running in this notebook's session. Default is the
+  // Jupyter interrupt: SIGINT, so the cell raises KeyboardInterrupt
+  // (cellExec catches BaseException and reports it like any error)
+  // and the session + variables survive. SIGINT is only sent while a
+  // run is actually pending — an idle session has nothing to stop.
+  // With {force: true} the session is SIGKILLed and dropped, for
+  // code that ignores SIGINT (custom handler, stuck native call):
+  // the interrupted run resolves with the died result and the key is
+  // recorded as lost, so the next run on the fresh session also
+  // reports sessionRestarted. Queued runs behind the interrupted one
+  // proceed on the fresh session (the client stops its sequence on
+  // the error result, so in practice there are none).
+  function interruptSession(notebook, { force = false } = {}) {
+    const key = pythonSessionKey(notebook.slug, notebook.path);
+    const session = sessions.get(key);
+    if (!session || session.dead || session.destroyed) {
+      return { interrupted: false, force, running: false };
+    }
+    const running = session.pending.size > 0;
+    if (force) {
+      session.destroyed = true;
+      try { session.proc.kill('SIGKILL'); } catch { /* already gone */ }
+      removeSession(session, { expected: false, reported: false });
+      return { interrupted: true, force: true, running };
+    }
+    if (!running) return { interrupted: false, force: false, running: false };
+    try {
+      session.proc.kill('SIGINT');
+    } catch {
+      return { interrupted: false, force: false, running };
+    }
+    return { interrupted: true, force: false, running: true };
+  }
+
   // Kill every session (tests, server shutdown).
   function closeAll() {
     for (const session of [...sessions.values()]) {
@@ -297,6 +336,7 @@ export function createPythonSessionManager({
   return {
     runCell,
     restartSession,
+    interruptSession,
     closeAll,
     // Test-only: the live sessions, keyed by pythonSessionKey().
     __sessions: sessions,
